@@ -12,9 +12,11 @@
  *
  *   pnpm run check:host                 # audit against the auto-detected host
  *   pnpm run check:host --host <dir>    # audit against a specific DSH package
+ *   pnpm run check:host --fetch latest  # download that core and audit it
  *   pnpm run check:host --write         # move the pins after a clean audit
  *
- * Exit codes: 0 clean, 1 mismatch, 2 the host could not be inspected.
+ * Exit codes: 0 clean (or written, nothing left), 1 mismatch, 2 the host could
+ * not be inspected, 3 pins were written but a ranged pin still needs a human.
  *
  * The audit is static (it imports the host libraries but never mounts a
  * Cordis context), so it cannot replace a real run on the new core.
@@ -356,7 +358,11 @@ async function main() {
       console.error('  widen or move these by hand; a range is a deliberate decision.')
     }
     if (movable.length > 0) console.log(`moved ${movable.length} pin(s) and the test expectation to ${hostVersion}; re-run the suite.`)
-    return ranged.length > 0 ? 1 : 0
+    // 3 is its own code so a caller can tell "written, but a human still has to
+    // decide about a range" apart from "nothing to do" (0) and "failed" (1)
+    // without scraping this log. The unattended workflow opens a pull request
+    // on 0 and leaves a range mismatch for a person on 3.
+    return ranged.length > 0 ? 3 : 0
   }
   console.error(`${mismatched.length} pin(s) do not match the running core.`)
   console.error(`  review the surface above, then re-run with --write to move the pins to ${hostVersion}.`)

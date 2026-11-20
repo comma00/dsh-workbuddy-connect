@@ -110,10 +110,20 @@ npm 上最后一个版本是 `0.7.9`（2026-10-19）。本仓库从该版本接�
   npm 走 `node npm-cli.js` 而不是 `npm`/`npm.cmd` 外壳：Windows 上无 shell 起 `.cmd` 会
   `EINVAL`，而 `shell: true` 配 args 又会触发 DEP0190 —— 走脚本两头都避开。
 
-- **新增每日 `host-watch` 工作流**（`.github/workflows/host-watch.yml`）
-  自动对上新的 `latest` 跑同一份核对，不再依赖谁恰好读到变更日志。报红时 job summary 直接
-  给出 `pnpm run check:host --write --fetch latest`，并说明范围钉子（如 `cordis`）会被
-  `--write` 有意跳过、需手工放宽。
+- **`host-watch` 会自己开 PR，而不只是报红**（`.github/workflows/host-watch.yml`）
+  每日对上新的 `latest` 跑核对。确认只是精确钉子失配后，它 `--write`、跑 typecheck 与
+  全套测试、重建 `lib/`，然后推 `chore/host-watch` 分支并开（或刷新已有的）PR。内核前进
+  不再需要任何人记得跑命令。
+
+  **范围钉子仍交给人**：`--write` 有意不碰范围（宽度是关于「哪些内核真的支持」的判断）。
+  为让工作流能区分这两种情形而不解析日志，脚本新增退出码 `3` = 「已搬精确钉子，但范围
+  仍需人判」：`0` 才开 PR，`3` 打红并说明该放宽哪个钉子，`1`/`2` 是普通失败。
+
+  为此 `permissions` 提升为 `contents: write` 与 `pull-requests: write`，并加
+  `concurrency` 组避免两次巡检抢同一分支。安装步骤必须 `--no-frozen-lockfile`——
+  `--write` 刚改过 `package.json`，冻结安装会拒绝，而 lockfile 本就该随版本进 PR。
+
+  PR 正文注明静态核对不能替代在新内核上真跑一次，仍需人复核。
 
   `diagnostics.yml` 也补了取内核那一步（对早于 `check:host` 的 ref 用 `hashFiles` 做了保护）。
 

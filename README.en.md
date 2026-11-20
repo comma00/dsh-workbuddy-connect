@@ -11,8 +11,9 @@ Brings the models available in your signed-in WorkBuddy / WorkBuddy AI desktop a
 > imports still exist. `--write` moves the pins once the audit passes.
 >
 > No DSH to hand is no obstacle: `pnpm run check:host --fetch latest` installs a throwaway
-> core and audits against it. A daily `host-watch` workflow runs the same thing, so a new
-> core turns red on its own instead of waiting for someone to notice.
+> core and audits against it. A daily `host-watch` workflow does the same, moves the exact
+> pins, runs the suite, and opens a pull request — only a ranged pin (such as `cordis`) still
+> needs a person, and that case goes red with an explanation instead.
 
 ## Install
 

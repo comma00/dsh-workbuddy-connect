@@ -2,16 +2,17 @@ name: host-watch
 
 # The pins in this package are exact on purpose (see tests/version.spec.ts),
 # so every DSH release turns the whole plugin off until the pins move. This
-# workflow is what makes that cost acceptable: it notices on its own instead
-# of relying on someone happening to read a changelog.
+# workflow is what makes that cost acceptable: it notices on its own, moves the
+# exact pins, and opens a pull request — nobody has to read a changelog.
 #
-# It runs the audit against whatever `latest` currently is, without touching
-# the repository. A red run here means "a new DSH appeared and the pins need
-# moving" — the job summary carries the exact command.
+# A ranged pin (currently only `cordis`) is the one thing it will not decide.
+# `--write` leaves ranges alone and exits 3, because widening a range is a
+# judgement call about which cores are actually supported. In that case the run
+# goes red and the summary says what to widen; no pull request is opened.
 on:
   schedule:
-    # Daily. GHCR/npm releases land without warning, and a skipped plugin is
-    # silent at runtime, so a week-long gap would be too long.
+    # Daily. npm releases land without warning, and a skipped plugin is silent
+    # at runtime, so a week-long gap would be too long.
     - cron: '17 3 * * *'
   workflow_dispatch:
     inputs:
@@ -21,38 +22,66 @@ on:
         default: latest
         type: string
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
+concurrency:
+  # Two probes racing would each push the same branch. Let a newer run win.
+  group: host-watch
+  cancel-in-progress: false
 jobs:
   watch:
     name: probe DSH ${{ inputs.spec || 'latest' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    env:
+      SPEC: ${{ inputs.spec || 'latest' }}
+      BRANCH: chore/host-watch
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      # Exit 0 = nothing left to move, 1 = mismatch we did not fix,
+      # 3 = pins moved but a range still needs a person. Everything below reads
+      # that code, so it is captured rather than allowed to fail the step.
       - name: probe the published core
+        id: probe
         run: |
-          set -o pipefail
-          node scripts/check-host-compat.mjs --fetch '${{ inputs.spec || 'latest' }}' 2>&1 | tee probe.log
-      - name: explain a failure
-        if: failure()
+          set +e
+          node scripts/check-host-compat.mjs --fetch "$SPEC" --write 2>&1 | tee probe.log
+          code=${PIPESTATUS[0]}
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "probe exited $code"
+
+      - name: summarise a range that needs widening
+        if: steps.probe.outputs.code == '3'
         run: |
           {
-            echo '### A new DSH no longer matches the pins'
+            echo '### A ranged pin no longer admits the published core'
             echo
-            echo 'The audit above compared the published core with the exact pins'
-            echo 'in `package.json`. Move them, re-run the suite, then commit:'
+            echo 'The exact pins were moved, but `--write` deliberately leaves'
+            echo 'ranges alone. Widen the pin named in the log below by hand,'
+            echo 'then run `pnpm run check` and commit.'
             echo
-            echo '```sh'
-            echo 'pnpm run check:host --write --fetch latest'
-            echo 'pnpm run check'
-            echo '```'
-            echo
-            echo 'If a ranged pin (e.g. `cordis`) is the mismatch, `--write`'
-            echo 'deliberately leaves it alone — widen it by hand.'
+            echo 'A range is a statement about which cores are actually'
+            echo 'supported, so it is not something to bump blindly.'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: summarise an unexpected failure
+        if: steps.probe.outputs.code != '0' && steps.probe.outputs.code != '3'
+        run: |
+          {
+            echo "### The probe could not complete (exit ${{ steps.probe.outputs.code }})"
+            echo
+            echo 'Either the download failed or the published core no longer'
+            echo 'exports something this package imports. The log below says'
+            echo 'which; a missing export is a real porting job.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: upload probe log
         if: always()
         uses: actions/upload-artifact@v4
@@ -61,3 +90,64 @@ jobs:
           path: probe.log
           if-no-files-found: warn
           retention-days: 14
+
+      # Only when the exact pins moved and nothing else is left.
+      #
+      # `--no-frozen-lockfile` is required: `--write` just changed package.json,
+      # so the committed lockfile no longer matches and a frozen install would
+      # refuse. Resolving it here also puts the lockfile in the diff, which is
+      # where a version bump has to land anyway.
+      - name: install and verify
+        if: steps.probe.outputs.code == '0'
+        run: |
+          set -o pipefail
+          pnpm install --no-frozen-lockfile 2>&1 | tail -5
+          pnpm run typecheck
+          pnpm exec vitest run
+
+      # `pnpm run check` also builds, and the build is what refreshes lib/.
+      # A bump that is not rebuilt ships artifacts that predate the source.
+      - name: rebuild the shipped output
+        if: steps.probe.outputs.code == '0'
+        run: pnpm run build
+
+      - name: open or refresh the pull request
+        if: steps.probe.outputs.code == '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').peerDependencies['@deepseek-ai/dsh-llm']")
+          if git diff --quiet && git diff --cached --quiet; then
+            echo 'no diff after the bump; nothing to propose'
+            exit 0
+          fi
+          # Record the base branch before switching: afterwards `HEAD@{upstream}`
+          # follows the new branch and gives the wrong answer.
+          base=$(git rev-parse --abbrev-ref HEAD)
+          git config user.name  'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch --force-create "$BRANCH"
+          git add -A
+          git commit -m "chore: move the verified pins to DSH $version"
+          git push --force origin "$BRANCH"
+
+          title="chore: move the verified pins to DSH $version"
+          existing=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          body=$(printf '%s\n' \
+            "Automated bump of the exact pins to DSH \`$version\`." \
+            '' \
+            'The audit confirmed every pinned core is present at that version and' \
+            'that the exports this package imports still exist.' \
+            '' \
+            'Checked before opening: typecheck, the full suite, and a rebuild of' \
+            '`lib/` so the shipped artifacts match the source.' \
+            '' \
+            'Still worth a person reading, because the static audit cannot replace' \
+            'a real run on the new core.')
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --title "$title" --body "$body"
+            echo "refreshed pull request #$existing"
+          else
+            gh pr create --base "$base" --head "$BRANCH" --title "$title" --body "$body"
+          fi

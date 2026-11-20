@@ -190,5 +190,16 @@ describe('peer manifest pins the verified DSH cores', () => {
       // would silently audit a downloaded one instead.
       expect(audit()).toMatch(/options\.fetch !== undefined && options\.host === undefined/)
     })
+
+    it('reports a written-but-blocked result with its own exit code', () => {
+      // `host-watch` branches on this code: 0 opens a pull request, 3 goes red
+      // and asks a person to widen the range. Collapsing 3 back into 1 would
+      // either open a knowingly-broken pull request or suppress the only
+      // automatic path there is, so the distinction is load-bearing.
+      const source = audit()
+      expect(source).toMatch(/return ranged\.length > 0 \? 3 : 0/)
+      // The documented contract has to name it too, or the code is folklore.
+      expect(source).toMatch(/3 pins were written but a ranged pin still needs a human/)
+    })
   })
 })
