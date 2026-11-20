@@ -99,10 +99,11 @@ describe('peer manifest pins the verified DSH cores', () => {
       readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
     ) as { peerDependencies: Record<string, string> }
     for (const name of DSH_SERVICE_PEERS) {
-      // 0.2.2-rc.1: the seven modules this package imports were re-checked on
-      // that core before moving the pins. The exact spelling is the point —
-      // see the docblock above; do not relax this to a range.
-      expect(pkg.peerDependencies[name], `${name} missing from peerDependencies`).toBe('0.2.2-rc.1')
+      // The seven modules this package imports were re-checked on that core
+      // before moving the pins. The exact spelling is the point — see the
+      // docblock above; do not relax this to a range. `pnpm run check:host
+      // --write` maintains this literal across bumps.
+      expect(pkg.peerDependencies[name], `${name} missing from peerDependencies`).toBe('0.2.2-rc.5')
     }
   })
 
@@ -112,7 +113,7 @@ describe('peer manifest pins the verified DSH cores', () => {
     const pkg = JSON.parse(
       readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
     ) as { peerDependencies: Record<string, string>, devDependencies: Record<string, string> }
-    expect(pkg.devDependencies['@deepseek-ai/dsh-atomic-write']).toBe('0.2.2-rc.1')
+    expect(pkg.devDependencies['@deepseek-ai/dsh-atomic-write']).toBe('0.2.2-rc.5')
     expect(pkg.peerDependencies['@deepseek-ai/dsh-atomic-write']).toBeUndefined()
   })
 

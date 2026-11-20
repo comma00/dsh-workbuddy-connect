@@ -177,9 +177,14 @@ function writeVersion(version, pins) {
   const nextManifest = `${JSON.stringify(manifest, null, 2)}\n`
 
   const pattern = /(expect\(pkg\.peerDependencies\[name\], `\$\{name\} missing from peerDependencies`\)\.toBe\(')[^']+('\))/
+  // The atomic-write assertion spells its version as a literal rather than
+  // through the loop, so it needs its own rewrite. Missing it here means every
+  // bump reports success but leaves the suite red until someone edits by hand.
+  const atomicPattern = /(expect\(pkg\.devDependencies\['@deepseek-ai\/dsh-atomic-write'\]\)\.toBe\(')[^']+('\))/
   const source = readFileSync(VERSION_SPEC, 'utf8')
   if (!pattern.test(source)) throw new Error('could not locate the peer expectation in tests/version.spec.ts')
-  const nextSpec = source.replace(pattern, `$1${version}$2`)
+  if (!atomicPattern.test(source)) throw new Error('could not locate the atomic-write expectation in tests/version.spec.ts')
+  const nextSpec = source.replace(pattern, `$1${version}$2`).replace(atomicPattern, `$1${version}$2`)
 
   writeFileSync(PACKAGE_JSON, nextManifest)
   writeFileSync(VERSION_SPEC, nextSpec)
@@ -257,6 +262,15 @@ async function main() {
     return 2
   }
   if (mismatched.length === 0) {
+    // `--write` still has work here: the test file's version literals can be
+    // stale even when the manifest is already correct (a hand bump, or a bump
+    // whose write got reverted), and skipping it would report a clean run while
+    // the suite stays red for reasons the audit says nothing about.
+    if (options.write === true) {
+      writeVersion(hostVersion, pins.filter(row => row.exact))
+      console.log(`pins already match; refreshed the test expectations in tests/version.spec.ts to ${hostVersion}.`)
+      return 0
+    }
     if (unverified.length > 0) console.log('pins match. Some modules could not be loaded here — confirm with a real run.')
     else console.log('pins match and every imported export is present.')
     return 0

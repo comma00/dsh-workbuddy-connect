@@ -13,6 +13,26 @@ npm 上最后一个版本是 `0.7.9`（2026-10-19）。本仓库从该版本接�
 
 ### 修复
 
+- **适配 DSH 0.2.2-rc.5**（`package.json`、`tests/version.spec.ts`）
+  内核从 `0.2.2-rc.1` 前进到 `0.2.2-rc.5`，六个精确钉子再次整份不匹配。
+  移动前逐项核对了上一轮修过的两处契约，确认没有回退：
+
+  | 契约 | rc.5 状态 |
+  |---|---|
+  | `cordis` 要求 | `dsh-settings` / `dsh-llm` / `dsh-attachment` 仍是 `~4.1.0`，宿主仍装 `4.1.0` |
+  | `describe().value` 取值 | 仍取自 `fiber.effectiveConfig` |
+  | profile 图片字段 | `maxRequestImages` / `imageOffloadCountQuantum` 仍为必填 |
+
+  因此 `^4.1.0` 的范围钉子保持不变，只搬六个精确钉子；`adapter.ts` 无需再改。
+
+- **`#133` 的 WSLENV 用例不再依赖运行终端**（`tests/issue-133-wslenv-helper-env.spec.ts`）
+  该用例直接断言 `process.env['WSLENV']` 为 `undefined`，而真实的 Windows Terminal
+  或 WSL 外壳会导出它（本机即为 `WT_SESSION:WT_PROFILE_ID:`）。于是在终端里跑就红、
+  在干净环境里跑就绿，与本包行为无关。
+
+  `beforeEach` 现在从 `vi.stubEnv('WSLENV', undefined)` 起跳，单条用例再各自 stub。
+  已双向验证：干净环境与带 `WSLENV` 环境均 25/25 通过。
+
 - **适配 DSH 0.2.2-rc.1**（`package.json`、`tests/version.spec.ts`）
   七个服务 peer 钉的是 `0.2.1-rc.2`，DSH 升到 `0.2.2-rc.1` 后整份插件被跳过：
 
@@ -73,6 +93,13 @@ npm 上最后一个版本是 `0.7.9`（2026-10-19）。本仓库从该版本接�
   链接保持原样，它们记录的是上游历史。
 
 ### 工具
+
+- **`--write` 现在能修好「清单已对、测试还是旧值」的情况**（`scripts/check-host-compat.mjs`）
+  先前 `--write` 只在钉子不匹配时才动手，且只改 `tests/version.spec.ts` 里循环那条断言，
+  漏掉了 `dsh-atomic-write` 那条用字面量写的断言。结果是核对报绿、测试报红，还得手工补。
+
+  两处都补上了：`--write` 在钉子已一致时仍会刷新测试里的版本字面量；原子的那条也有
+  自己的改写分支。两条断言缺任一都会显式报错，不再静默漏改。
 
 - **`pnpm run check:host`：把兼容性核对做成一条命令**（`scripts/check-host-compat.mjs`）
   精确钉版策略的代价是每次 DSH 升级都要人工核一遍：跑的是哪个内核、清单该搬到哪里、

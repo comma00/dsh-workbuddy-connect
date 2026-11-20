@@ -189,6 +189,12 @@ describe('#133 helper spawn wiring (spawnAt via the provider)', () => {
   beforeEach(() => {
     spawns = []
     answer = () => {}
+    // Start from a known-clean ambient `WSLENV`. A real WSL or Windows Terminal
+    // shell exports it (this repo's own dev box sets `WT_SESSION:WT_PROFILE_ID:`),
+    // and the assertions below read `process.env` directly — so without pinning
+    // it here the suite passes or fails depending on which terminal ran it.
+    // Individual cases stub their own value, which this baseline only precedes.
+    vi.stubEnv('WSLENV', undefined)
     execFileMock.mockReset().mockImplementation((path: string, _args: unknown[], options: CapturedSpawn['options'], callback: CapturedSpawn['callback']) => {
       const spawn = { path, options, callback }
       spawns.push(spawn)

@@ -42,7 +42,7 @@
 <summary>手动安装（命令行，仅 Web / TUI）</summary>
 
 ```sh
-# Web（按实际内核固定版本，示例为 0.2.2-rc.1 → 0.7.9；也可用 github:comma00/dsh-workbuddy-connect 从源码安装）
+# Web（按实际内核固定版本，示例为 0.2.2-rc.5 → 0.7.9；也可用 github:comma00/dsh-workbuddy-connect 从源码安装）
 dsh plugin --profile web add dsh-workbuddy-connect@0.7.9
 dsh web
 
