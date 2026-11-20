@@ -53,6 +53,25 @@ jobs:
         run: |
           set -o pipefail
           pnpm install --frozen-lockfile 2>&1 | tee ci-logs/install.log
+      # `pnpm run check` starts with `check:host`, and no runner has a DSH
+      # installed, so without this the very first step fails with exit 2 and
+      # nothing else ever runs. `--fetch` installs the core into a scratch dir
+      # for the audit alone; the suite itself still runs against the pinned dep
+      # tree, so the installed versions never affect what the tests exercise.
+      #
+      # Guarded, because older refs predate `check:host` entirely — the default
+      # input is 0.6.4, which still ran `typecheck && test && build`.
+      #
+      # Note this probes `latest`, not the version the ref happens to pin. That
+      # is deliberate for a diagnostic run: it answers "is this ref still fine
+      # against today's core". A ref pinned to an older core therefore goes red
+      # here, which is the intended signal rather than a bug. `host-watch` is
+      # the workflow that tracks releases; this one diagnoses a specific commit.
+      - name: fetch the core to audit against
+        if: hashFiles('scripts/check-host-compat.mjs') != ''
+        run: |
+          set -o pipefail
+          node scripts/check-host-compat.mjs --fetch latest 2>&1 | tee ci-logs/host.log
       - name: check
         if: inputs.test_scope != 'windows-registry'
         run: |

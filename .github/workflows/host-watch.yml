@@ -1,0 +1,63 @@
+name: host-watch
+
+# The pins in this package are exact on purpose (see tests/version.spec.ts),
+# so every DSH release turns the whole plugin off until the pins move. This
+# workflow is what makes that cost acceptable: it notices on its own instead
+# of relying on someone happening to read a changelog.
+#
+# It runs the audit against whatever `latest` currently is, without touching
+# the repository. A red run here means "a new DSH appeared and the pins need
+# moving" — the job summary carries the exact command.
+on:
+  schedule:
+    # Daily. GHCR/npm releases land without warning, and a skipped plugin is
+    # silent at runtime, so a week-long gap would be too long.
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      spec:
+        description: DSH version or dist-tag to probe
+        required: false
+        default: latest
+        type: string
+permissions:
+  contents: read
+jobs:
+  watch:
+    name: probe DSH ${{ inputs.spec || 'latest' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: probe the published core
+        run: |
+          set -o pipefail
+          node scripts/check-host-compat.mjs --fetch '${{ inputs.spec || 'latest' }}' 2>&1 | tee probe.log
+      - name: explain a failure
+        if: failure()
+        run: |
+          {
+            echo '### A new DSH no longer matches the pins'
+            echo
+            echo 'The audit above compared the published core with the exact pins'
+            echo 'in `package.json`. Move them, re-run the suite, then commit:'
+            echo
+            echo '```sh'
+            echo 'pnpm run check:host --write --fetch latest'
+            echo 'pnpm run check'
+            echo '```'
+            echo
+            echo 'If a ranged pin (e.g. `cordis`) is the mismatch, `--write`'
+            echo 'deliberately leaves it alone — widen it by hand.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: upload probe log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-watch-log
+          path: probe.log
+          if-no-files-found: warn
+          retention-days: 14

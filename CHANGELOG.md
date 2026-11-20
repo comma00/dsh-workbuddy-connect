@@ -94,6 +94,29 @@ npm 上最后一个版本是 `0.7.9`（2026-10-19）。本仓库从该版本接�
 
 ### 工具
 
+- **`--fetch`：手边没有 DSH 也能核对，CI 不再必然报红**（`scripts/check-host-compat.mjs`）
+  精确钉版的真正代价不是「要跑一条命令」，而是**得先有宿主**。CI 里没有任何 runner 装过
+  DSH，而 `pnpm run check` 的第一环就是 `check:host`，于是流水线在第 1 步就以退出码 `2`
+  断掉，后面全部不跑。
+
+  `--fetch <版本|tag>` 把指定内核装进 `node_modules/.cache/check-host` 再核对，用完即弃。
+  传 `latest` / `next` 会跟随 dist-tag —— 这正是「上游动了而没人改过仓库」能被发现的原因。
+  `--host` 优先于 `--fetch`，明确指定的目录不会被下载的顶掉。
+
+  顺带修了让它真正可用的一处：`hostCopyOf()` 原先只查 `<host>/node_modules/`，而 registry
+  安装会把内核**平铺**到顶层，于是一棵装好的树被判成所有内核都缺、还误报「cannot run on
+  this core」。现在按父目录逐级上溯查找。
+
+  npm 走 `node npm-cli.js` 而不是 `npm`/`npm.cmd` 外壳：Windows 上无 shell 起 `.cmd` 会
+  `EINVAL`，而 `shell: true` 配 args 又会触发 DEP0190 —— 走脚本两头都避开。
+
+- **新增每日 `host-watch` 工作流**（`.github/workflows/host-watch.yml`）
+  自动对上新的 `latest` 跑同一份核对，不再依赖谁恰好读到变更日志。报红时 job summary 直接
+  给出 `pnpm run check:host --write --fetch latest`，并说明范围钉子（如 `cordis`）会被
+  `--write` 有意跳过、需手工放宽。
+
+  `diagnostics.yml` 也补了取内核那一步（对早于 `check:host` 的 ref 用 `hashFiles` 做了保护）。
+
 - **`--write` 现在能修好「清单已对、测试还是旧值」的情况**（`scripts/check-host-compat.mjs`）
   先前 `--write` 只在钉子不匹配时才动手，且只改 `tests/version.spec.ts` 里循环那条断言，
   漏掉了 `dsh-atomic-write` 那条用字面量写的断言。结果是核对报绿、测试报红，还得手工补。

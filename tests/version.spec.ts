@@ -166,4 +166,29 @@ describe('peer manifest pins the verified DSH cores', () => {
     expect(pkg.peerDependencies['@deepseek-ai/cordis']).toBe('^4.1.0')
     expect(pkg.devDependencies['@deepseek-ai/cordis']).toBe('^4.1.0')
   })
+
+  describe('the audit can obtain a host by itself', () => {
+    const audit = () => readFileSync(new URL('../scripts/check-host-compat.mjs', import.meta.url), 'utf8')
+
+    it('resolves cores from a flattened install too', () => {
+      // `npm install @deepseek-ai/dsh` flattens the cores beside `dsh` rather
+      // than nesting them. Looking only in `<host>/node_modules/` reported
+      // every core absent on such a tree and claimed the plugin could not run.
+      // The by-parent walk in hostCopyOf is what makes `--fetch` meaningful.
+      expect(audit()).toMatch(/const parent = dirname\(current\)/)
+    })
+
+    it('offers --fetch so CI needs no local DSH', () => {
+      // `pnpm run check` begins with `check:host`, and no CI runner has DSH
+      // installed, so without a self-serve fetch the pipeline fails at step one.
+      expect(audit()).toContain("'--fetch'")
+      expect(audit()).toMatch(/npm-cli\.js/)
+    })
+
+    it('does not let --host and --fetch fight', () => {
+      // An explicit directory must win; otherwise a dispatch that names a host
+      // would silently audit a downloaded one instead.
+      expect(audit()).toMatch(/options\.fetch !== undefined && options\.host === undefined/)
+    })
+  })
 })

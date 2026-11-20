@@ -20,7 +20,8 @@
  * Cordis context), so it cannot replace a real run on the new core.
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -47,14 +48,16 @@ const RUNTIME_SURFACE = {
   '@deepseek-ai/cordis': ['Context'],
 }
 
-/** Parse the two flags the audit understands. */
+/** Parse the flags the audit understands. */
 function parseArgs(argv) {
-  const options = { host: undefined, write: false }
+  const options = { host: undefined, write: false, fetch: undefined }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     if (arg === '--write') options.write = true
     else if (arg === '--host') options.host = argv[++index]
     else if (arg.startsWith('--host=')) options.host = arg.slice('--host='.length)
+    else if (arg === '--fetch') options.fetch = argv[++index]
+    else if (arg.startsWith('--fetch=')) options.fetch = arg.slice('--fetch='.length)
     else if (arg === '--help' || arg === '-h') options.help = true
     else throw new Error(`unknown argument: ${arg}`)
   }
@@ -74,9 +77,48 @@ function detectHost(explicit) {
   const beside = join(dirname(process.execPath), 'node_modules', '@deepseek-ai', 'dsh')
   if (existsSync(join(beside, 'package.json'))) return beside
   throw new Error(
-    'cannot locate a DSH installation; pass --host <path to the @deepseek-ai/dsh package> '
-    + 'or set DSH_INSTALL_DIR',
+    'cannot locate a DSH installation; pass --host <path to the @deepseek-ai/dsh package>, '
+    + 'set DSH_INSTALL_DIR, or use --fetch latest',
   )
+}
+
+/**
+ * Install a DSH from the registry into a scratch directory and return it.
+ *
+ * This is what makes the audit usable where no DSH exists at all — CI, or any
+ * machine that merely wants to know whether a release is still supported. The
+ * version may be a dist-tag (`latest`, `next`), which is how the scheduled
+ * workflow detects that upstream moved without anyone bumping anything.
+ *
+ * `npm` is used rather than `pnpm` because only `npm` is guaranteed present
+ * wherever `node` runs these scripts; the install is throwaway, so the
+ * lockfile-less flat layout it produces is exactly the flattened tree
+ * {@link hostCopyOf} already walks.
+ *
+ * npm is invoked through its own `npm-cli.js` run by the current `node` rather
+ * than through the `npm`/`npm.cmd` shim. The shim needs `shell: true` on
+ * Windows (without it `spawnSync` answers `EINVAL`), and `shell` together with
+ * an args array raises DEP0190 on modern Node — going through the script
+ * satisfies both without a shell.
+ */
+function fetchHost(spec) {
+  const directory = join(PACKAGE_DIR, 'node_modules', '.cache', 'check-host')
+  rmSync(directory, { recursive: true, force: true })
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(join(directory, 'package.json'), '{"name":"check-host-probe","private":true}\n')
+  const npmCli = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  console.log(`fetch   @deepseek-ai/dsh@${spec} (this can take a minute)`)
+  const result = spawnSync(
+    process.execPath,
+    [npmCli, 'install', `@deepseek-ai/dsh@${spec}`, '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel', 'error'],
+    { cwd: directory, stdio: 'inherit' },
+  )
+  if (result.status !== 0) throw new Error(`could not install @deepseek-ai/dsh@${spec}`)
+  const installed = join(directory, 'node_modules', '@deepseek-ai', 'dsh')
+  if (!existsSync(join(installed, 'package.json'))) {
+    throw new Error(`@deepseek-ai/dsh@${spec} installed without a readable manifest`)
+  }
+  return installed
 }
 
 /** Read a package manifest, or undefined when it is not installed. */
@@ -86,10 +128,28 @@ function manifestAt(directory) {
   return JSON.parse(readFileSync(filename, 'utf8'))
 }
 
-/** The host's own copy of one `@deepseek-ai/*` package. */
+/**
+ * The host's own copy of one `@deepseek-ai/*` package.
+ *
+ * Two layouts have to resolve. A locally installed DSH nests its cores under
+ * `<host>/node_modules/`; a registry install (`npm install @deepseek-ai/dsh`)
+ * flattens them into the consumer's top-level `node_modules/`, beside `dsh`
+ * rather than inside it. Only checking the nested form made every core look
+ * absent on a flattened tree and misreported the plugin as unrunnable.
+ *
+ * The walk stops at the filesystem root and returns the first existing
+ * candidate, preferring the host's own tree so a nested copy always wins.
+ */
 function hostCopyOf(hostDir, name) {
   const short = name.startsWith('@deepseek-ai/') ? name.slice('@deepseek-ai/'.length) : name
-  return join(hostDir, 'node_modules', '@deepseek-ai', short)
+  let current = hostDir
+  for (;;) {
+    const candidate = join(current, 'node_modules', '@deepseek-ai', short)
+    if (existsSync(join(candidate, 'package.json'))) return candidate
+    const parent = dirname(current)
+    if (parent === current) return candidate
+    current = parent
+  }
 }
 
 /**
@@ -211,11 +271,20 @@ function hostSatisfies(hostDir) {
 async function main() {
   const options = parseArgs(process.argv.slice(2))
   if (options.help === true) {
-    console.log('usage: check-host-compat.mjs [--host <dsh package dir>] [--write]')
+    console.log('usage: check-host-compat.mjs [--host <dsh package dir>] [--fetch <version|tag>] [--write]')
+    console.log('')
+    console.log('  --host   audit a DSH already on disk')
+    console.log('  --fetch  install that @deepseek-ai/dsh spec into a scratch dir and audit it')
+    console.log('           (`latest` / `next` follow the dist-tags — use this where no DSH exists)')
     return 0
   }
 
-  const hostDir = detectHost(options.host)
+  // `--host` wins: an explicit directory is always what the caller meant. A
+  // `--fetch` failure surfaces as exit 2 through the catch below rather than
+  // being mistaken for a compatibility verdict.
+  const hostDir = options.fetch !== undefined && options.host === undefined
+    ? fetchHost(options.fetch)
+    : detectHost(options.host)
   const hostVersion = manifestAt(hostDir)?.version
   if (hostVersion === undefined) throw new Error(`${hostDir} has no readable package.json`)
 

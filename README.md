@@ -9,9 +9,13 @@
 
 > **DSH 升级后先跑 `pnpm run check:host`。** 服务 peer 是精确钉版（见
 > `tests/version.spec.ts` 的 docblock），这是刻意的：caret 会静默放行没人跑过的 rc。
-> 代价是每次内核升级都要核对一遍 —— 这个命令就是那一步，它比对 6 个 peer 的声明值与
+> 代价是每次内核升级都要核对一遍 —— 这个命令就是那一步，它比对 peer 的声明值与
 > 宿主实际版本，并确认本包 import 的具名导出仍然存在。加 `--write` 可在核对通过后
 > 把清单搬到当前内核。
+>
+> 手边没有 DSH 也能查：`pnpm run check:host --fetch latest` 会自己拉一份现成的内核
+> 来比对。仓库另有每日 `host-watch` 工作流跑同一件事，新内核出现时会自动报红，
+> 所以不盯着也能知道。
 
 ## 安装
 
@@ -138,6 +142,8 @@ dsh plugin --profile web exec dsh-workbuddy-connect doctor --provider workbuddy-
 
 | DSH 内核 | 推荐插件版 | 注意事项 |
 |---|---|---|
+| `0.2.2-rc.5` | unreleased | 当前工作树适配这一内核，尚未发布版本号。内核前进后 peer 会整份失配、插件被跳过，先跑 `pnpm run check:host`。 |
+| `0.2.2-rc.1` | unreleased | 同一线的前一内核；`cordis` 必须 ≥ `4.1.0`，4.0.x 上设置开关失效（`describe()` 读 `fiber.effectiveConfig`，该属性 4.0.5 没有）。 |
 | `0.2.1-rc.2` | `0.7.9` | 仅适配这一内核；`0.2.0-rc.2` 与 `0.2.1-rc.2` 不同，请核对 App 内置版本。 |
 | `0.2.1-rc.1` | `0.7.7` | 内核升级到 `@earendil-works/pi-ai` 1.3.0，插件同步自带 1.3.0，历史遗留的 0.87.1 overrides 必须移除（见下方 pi-ai 说明）。 |
 | `0.2.0-rc.2` | `0.7.6` | 上一代内核线；修复企业账号模型目录缺项与国际版对话被渠道校验拦截，勿停留在有注册表回归的 0.7.2。 |
