@@ -429,3 +429,75 @@ describe('error text policy against the host AUTH heuristic (PR #58)', () => {
     expect(HOST_AUTH_HEURISTIC.test(body.error.message)).toBe(false)
   })
 })
+
+describe('upstream review answer that asks for a resend', () => {
+  /**
+   * The CN gateway declines a request with `400` and the wording
+   * `请求被拦截，请重新发送` ("request intercepted, please resend"). The wording
+   * itself invites another attempt, and a resend often passes, so the shim
+   * retries a bounded number of times before failing the turn.
+   *
+   * These tests pin both halves: the invite is followed, and nothing else is.
+   * A retry that fires on an ordinary 4xx would resend a request the upstream
+   * has already judged impossible (an unknown model, a malformed body) and add
+   * a second of latency to a failure that will not change.
+   */
+  const REVIEW_BODY = JSON.stringify({ displayMsg: { zh: '请求被拦截，请重新发送' } })
+
+  /** Post one chat turn and return the response plus how many upstream calls it took. */
+  async function send(upstream: () => WorkBuddyChatResult): Promise<{ status: number, calls: number }> {
+    const harness = await startShim(upstream)
+    const response = await fetch(`${harness.shim.baseUrl()}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', authorization: `Bearer ${harness.shim.token()}` },
+      body: JSON.stringify({ model: 'hy3', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    const status = response.status
+    await response.text()
+    return { status, calls: harness.upstreamBodies.length }
+  }
+
+  it('resends after a review rejection and reports the answer that finally arrives', async () => {
+    let attempt = 0
+    const { status, calls } = await send(() => {
+      attempt += 1
+      if (attempt < 2) return { ok: false, status: 400, kind: 'client', message: REVIEW_BODY }
+      return {
+        ok: true,
+        response: new Response('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      }
+    })
+    expect(calls).toBe(2)
+    expect(status).toBe(200)
+  }, 15_000)
+
+  it('gives up after the bounded number of resends', async () => {
+    // Two retries after the first attempt: the loop must terminate on its own
+    // rather than resending until something changes.
+    const { status, calls } = await send(() => ({ ok: false, status: 400, kind: 'client', message: REVIEW_BODY }))
+    expect(calls).toBe(3)
+    expect(status).toBe(400)
+  }, 15_000)
+
+  it('does not resend an ordinary 400 that the wording never invited', async () => {
+    const { status, calls } = await send(() => ({
+      ok: false,
+      status: 400,
+      kind: 'client',
+      message: JSON.stringify({ msg: 'unknown model: nope' }),
+    }))
+    expect(calls).toBe(1)
+    expect(status).toBe(400)
+  })
+
+  it('does not resend when the status is not a 400, even with the same wording', async () => {
+    // A dead session or exhausted credit will answer identically however many
+    // times it is asked, and each ask may cost the user a real request.
+    const { status, calls } = await send(() => ({ ok: false, status: 401, kind: 'session_dead', message: REVIEW_BODY }))
+    expect(calls).toBe(1)
+    expect(status).toBe(401)
+  })
+})

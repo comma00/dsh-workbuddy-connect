@@ -56,6 +56,22 @@ export interface WorkBuddyShimOptions {
 
 const REQUEST_BODY_LIMIT = 64 * 1024 * 1024
 
+/**
+ * Delays before resending a chat body the upstream declined with its
+ * "please resend" review answer.
+ *
+ * The CN gateway answers `400` with `请求被拦截，请重新发送` ("request intercepted,
+ * please resend") when its safety review declines a request. The message asks
+ * for a resend, and a resend frequently succeeds, so the shim retries twice
+ * before failing the user's turn on the first intercept. Only that exact
+ * wording is retried: every other 4xx is a real client error that a resend
+ * cannot turn into an answer.
+ */
+const REVIEW_RETRY_DELAYS_MS = [300, 900] as const
+
+/** The upstream's own wording for a review rejection that invites a resend. */
+const REVIEW_RESEND_MARKER = '请重新发送'
+
 /** Chat-completion POSTs must carry a JSON body type (simple-request CSRF drops here). */
 function isJsonContentType(req: IncomingMessage): boolean {
   const type = req.headers['content-type']
@@ -218,7 +234,19 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
 
     const controller = new AbortController()
     req.on('close', () => controller.abort())
-    const result = await client.chatStream(credential, prepared, controller.signal)
+    let result = await client.chatStream(credential, prepared, controller.signal)
+    for (const delayMs of REVIEW_RETRY_DELAYS_MS) {
+      if (result.ok || controller.signal.aborted) break
+      // Only the upstream's own "please resend" review answer is retried; a
+      // resend cannot repair a genuine client error such as an unknown model.
+      if (result.status !== 400 || result.kind !== 'client') break
+      const reviewDetail = extractDisplayErrorMessage(result.message) ?? result.message
+      if (!reviewDetail.includes(REVIEW_RESEND_MARKER)) break
+      logger?.warn(`dsh-workbuddy-connect: upstream review asked for a resend (http ${result.status}); retrying in ${delayMs}ms`)
+      await new Promise(resolve => setTimeout(resolve, delayMs))
+      if (controller.signal.aborted) break
+      result = await client.chatStream(credential, prepared, controller.signal)
+    }
 
     if (!result.ok) {
       const detail = extractDisplayErrorMessage(result.message) ?? result.message.slice(0, 400)
