@@ -48,14 +48,34 @@ jobs:
       # Exit 0 = nothing left to move, 1 = mismatch we did not fix,
       # 3 = pins moved but a range still needs a person. Everything below reads
       # that code, so it is captured rather than allowed to fail the step.
+      #
+      # `--bump` raises the package version in the same write. A moved pin under
+      # an unchanged version number is how one version ends up describing two
+      # incompatible core lines, which is exactly the hole this closed.
       - name: probe the published core
         id: probe
         run: |
           set +e
-          node scripts/check-host-compat.mjs --fetch "$SPEC" --write 2>&1 | tee probe.log
+          version_before=$(node -p "require('./package.json').version")
+          node scripts/check-host-compat.mjs --fetch "$SPEC" --write --bump 2>&1 | tee probe.log
           code=${PIPESTATUS[0]}
+          version_after=$(node -p "require('./package.json').version")
           echo "code=$code" >> "$GITHUB_OUTPUT"
-          echo "probe exited $code"
+          echo "before=$version_before" >> "$GITHUB_OUTPUT"
+          echo "after=$version_after" >> "$GITHUB_OUTPUT"
+          echo "probe exited $code (version $version_before -> $version_after)"
+
+      # Belt and braces on the pairing: if pins moved but the version did not,
+      # stop rather than open a pull request that would ship the collision.
+      - name: refuse a pin move without a version move
+        if: steps.probe.outputs.code == '0' && steps.probe.outputs.before == steps.probe.outputs.after
+        run: |
+          if git diff --quiet -- package.json; then
+            echo 'nothing moved; nothing to do'
+            exit 0
+          fi
+          echo '::error::pins moved but the package version did not; refusing to propose this'
+          exit 1
 
       - name: summarise a range that needs widening
         if: steps.probe.outputs.code == '3'
@@ -117,7 +137,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          version=$(node -p "require('./package.json').peerDependencies['@deepseek-ai/dsh-llm']")
+          core=$(node -p "require('./package.json').peerDependencies['@deepseek-ai/dsh-llm']")
+          plugin=$(node -p "require('./package.json').version")
           if git diff --quiet && git diff --cached --quiet; then
             echo 'no diff after the bump; nothing to propose'
             exit 0
@@ -129,16 +150,17 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git switch --force-create "$BRANCH"
           git add -A
-          git commit -m "chore: move the verified pins to DSH $version"
+          git commit -m "chore: move the verified pins to DSH $core (plugin $plugin)"
           git push --force origin "$BRANCH"
 
-          title="chore: move the verified pins to DSH $version"
+          title="chore: move the verified pins to DSH $core (plugin $plugin)"
           existing=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
           body=$(printf '%s\n' \
-            "Automated bump of the exact pins to DSH \`$version\`." \
+            "Automated release: plugin \`$plugin\`, pinned to DSH \`$core\`." \
             '' \
             'The audit confirmed every pinned core is present at that version and' \
-            'that the exports this package imports still exist.' \
+            'that the exports this package imports still exist. The package version' \
+            'moved with the pins, so this number describes exactly one peer contract.' \
             '' \
             'Checked before opening: typecheck, the full suite, and a rebuild of' \
             '`lib/` so the shipped artifacts match the source.' \

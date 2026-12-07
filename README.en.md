@@ -139,8 +139,8 @@ The plugin version must match the DSH core — a mismatched combination fails to
 
 | DSH core | Recommended plugin | Notes |
 |---|---|---|
-| `0.2.2-rc.5` | unreleased | The working tree targets this core; no version published yet. A core bump fails every pin and the plugin is skipped — run `pnpm run check:host` first. |
-| `0.2.2-rc.1` | unreleased | Earlier core on the same line; needs `cordis` >= `4.1.0`, and on 4.0.x the settings switch breaks (`describe()` reads `fiber.effectiveConfig`, absent in 4.0.5). |
+| `0.2.2-rc.5` | `0.7.10` | Current core. A core bump fails every pin and the plugin is skipped — run `pnpm run check:host` first. |
+| `0.2.2-rc.1` | `0.7.10` | Earlier core on the same line; needs `cordis` >= `4.1.0`, and on 4.0.x the settings switch breaks (`describe()` reads `fiber.effectiveConfig`, absent in 4.0.5). |
 | `0.2.1-rc.2` | `0.7.9` | Targets this core only; `0.2.0-rc.2` and `0.2.1-rc.2` differ. Check the core bundled in your Desktop app. |
 | `0.2.1-rc.1` | `0.7.7` | The core moved to `@earendil-works/pi-ai` 1.3.0, so the plugin bundles 1.3.0 too — a leftover 0.87.1 overrides entry must be removed (see the pi-ai note below). |
 | `0.2.0-rc.2` | `0.7.6` | Previous core line; fixes enterprise catalog gaps and international chat requests blocked by the upstream channel check. Avoid 0.7.2 with its registry regression. |

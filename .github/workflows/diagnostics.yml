@@ -3,9 +3,13 @@ on:
   workflow_dispatch:
     inputs:
       target_ref:
-        description: Commit or branch to check (record resolved SHA)
+        description: Commit or branch to check (the resolved SHA is recorded in the log)
         required: true
-        default: dfb17949cbf9ba5d93ac41c76cbe436a3a331d07
+        # `main`, not a frozen SHA. The old default was 0.6.4's commit, so the
+        # button labelled "run the checks" exercised two-month-old code against
+        # a core line nobody runs any more. A pinned SHA is still what you pass
+        # to reproduce a specific report; it is just not the default.
+        default: main
         type: string
       test_scope:
         description: full runs the whole check suite (default); windows-registry runs only the PowerShell 5.1 registry integration spec, on the Windows runners
@@ -55,23 +59,26 @@ jobs:
           pnpm install --frozen-lockfile 2>&1 | tee ci-logs/install.log
       # `pnpm run check` starts with `check:host`, and no runner has a DSH
       # installed, so without this the very first step fails with exit 2 and
-      # nothing else ever runs. `--fetch` installs the core into a scratch dir
-      # for the audit alone; the suite itself still runs against the pinned dep
-      # tree, so the installed versions never affect what the tests exercise.
+      # nothing else ever runs.
       #
-      # Guarded, because older refs predate `check:host` entirely — the default
-      # input is 0.6.4, which still ran `typecheck && test && build`.
+      # The core is supplied through `DSH_CHECK_HOST_FETCH` rather than by
+      # running `--fetch` in its own step: a fetched tree is thrown away when
+      # that process exits, so a separate step would hand nothing to the next
+      # one. This way `check:host` itself downloads it, once, and cleans up.
       #
-      # Note this probes `latest`, not the version the ref happens to pin. That
-      # is deliberate for a diagnostic run: it answers "is this ref still fine
-      # against today's core". A ref pinned to an older core therefore goes red
-      # here, which is the intended signal rather than a bug. `host-watch` is
-      # the workflow that tracks releases; this one diagnoses a specific commit.
-      - name: fetch the core to audit against
+      # It fetches the version *this ref pins*, not `latest`. Probing `latest`
+      # would report a red run for every older ref, which buries the failures
+      # this workflow exists to diagnose. Drift from `latest` is `host-watch`'s
+      # job; this workflow answers "does this commit work on the core it claims".
+      #
+      # Guarded, because older refs predate `check:host` and their pins are
+      # ranges (`^0.1.5-rc.1 || …`), which is not an installable spec.
+      - name: decide which core to audit against
         if: hashFiles('scripts/check-host-compat.mjs') != ''
         run: |
-          set -o pipefail
-          node scripts/check-host-compat.mjs --fetch latest 2>&1 | tee ci-logs/host.log
+          spec=$(node -p "require('./package.json').peerDependencies['@deepseek-ai/dsh-llm'] || 'latest'")
+          echo "pinned core: $spec"
+          echo "DSH_CHECK_HOST_FETCH=$spec" >> "$GITHUB_ENV"
       - name: check
         if: inputs.test_scope != 'windows-registry'
         run: |

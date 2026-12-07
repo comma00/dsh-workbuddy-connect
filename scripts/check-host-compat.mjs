@@ -13,18 +13,25 @@
  *   pnpm run check:host                 # audit against the auto-detected host
  *   pnpm run check:host --host <dir>    # audit against a specific DSH package
  *   pnpm run check:host --fetch latest  # download that core and audit it
- *   pnpm run check:host --write         # move the pins after a clean audit
+ *   pnpm run check:host --write --bump  # move the pins and the plugin version
  *
  * Exit codes: 0 clean (or written, nothing left), 1 mismatch, 2 the host could
  * not be inspected, 3 pins were written but a ranged pin still needs a human.
+ *
+ * `--bump [patch|minor|major]` raises `package.json`'s version in the same
+ * write, because a moved pin under an unchanged version number makes one
+ * version describe two incompatible core lines. It only fires when a pin
+ * actually moves; a tree that merely needs its test literals refreshed is not a
+ * release.
  *
  * The audit is static (it imports the host libraries but never mounts a
  * Cordis context), so it cannot replace a real run on the new core.
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -50,9 +57,32 @@ const RUNTIME_SURFACE = {
   '@deepseek-ai/cordis': ['Context'],
 }
 
+/**
+ * Raise a plugin version by one step.
+ *
+ * `patch` is the default because that is this package's own convention: 0.7.6
+ * (core 0.2.0-rc.2), 0.7.7 (0.2.1-rc.1), 0.7.8/0.7.9 (0.2.1-rc.2) all stepped
+ * the patch number across a core move. A bump that changes the plugin's own
+ * surface is a judgement this function cannot make, hence the explicit
+ * `minor`/`major` overrides.
+ *
+ * A prerelease suffix is dropped: 0.7.10-rc.1 + patch is 0.7.11, because a
+ * published prerelease is superseded by the next release, not extended.
+ */
+export function bumpVersion(version, kind = 'patch') {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version)
+  if (match === null) throw new Error(`cannot bump "${version}": not a version`)
+  let [major, minor, patch] = [Number(match[1]), Number(match[2]), Number(match[3])]
+  if (kind === 'major') [major, minor, patch] = [major + 1, 0, 0]
+  else if (kind === 'minor') [minor, patch] = [minor + 1, 0]
+  else if (kind === 'patch') patch += 1
+  else throw new Error(`unknown bump kind "${kind}"; use patch, minor or major`)
+  return `${major}.${minor}.${patch}`
+}
+
 /** Parse the flags the audit understands. */
 function parseArgs(argv) {
-  const options = { host: undefined, write: false, fetch: undefined }
+  const options = { host: undefined, write: false, fetch: undefined, bump: undefined }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     if (arg === '--write') options.write = true
@@ -60,6 +90,15 @@ function parseArgs(argv) {
     else if (arg.startsWith('--host=')) options.host = arg.slice('--host='.length)
     else if (arg === '--fetch') options.fetch = argv[++index]
     else if (arg.startsWith('--fetch=')) options.fetch = arg.slice('--fetch='.length)
+    // `--bump` takes an optional value so the common case stays a bare flag.
+    else if (arg === '--bump') {
+      const next = argv[index + 1]
+      if (next !== undefined && /^(patch|minor|major)$/.test(next)) {
+        options.bump = next
+        index += 1
+      } else options.bump = 'patch'
+    }
+    else if (arg.startsWith('--bump=')) options.bump = arg.slice('--bump='.length)
     else if (arg === '--help' || arg === '-h') options.help = true
     else throw new Error(`unknown argument: ${arg}`)
   }
@@ -73,19 +112,25 @@ function parseArgs(argv) {
  * upward module walk finds nothing. The launcher's own node binary is the
  * reliable anchor: `dsh` is installed beside it.
  */
-function detectHost(explicit) {
+export function detectHost(explicit) {
   if (explicit !== undefined) return resolve(explicit)
   if (process.env.DSH_INSTALL_DIR !== undefined) return resolve(process.env.DSH_INSTALL_DIR)
   const beside = join(dirname(process.execPath), 'node_modules', '@deepseek-ai', 'dsh')
   if (existsSync(join(beside, 'package.json'))) return beside
+  // `DSH_CHECK_HOST_FETCH` lets a caller that cannot pass flags — `pnpm run
+  // check` invoking `check:host` through npm scripts — still supply a host.
+  // Without it, CI fetches a core in one step and then the very next step finds
+  // nothing, because the fetched tree is cleaned up when that step exits.
+  const fetchSpec = process.env.DSH_CHECK_HOST_FETCH
+  if (fetchSpec !== undefined && fetchSpec !== '') return fetchHost(fetchSpec).hostDir
   throw new Error(
     'cannot locate a DSH installation; pass --host <path to the @deepseek-ai/dsh package>, '
-    + 'set DSH_INSTALL_DIR, or use --fetch latest',
+    + 'set DSH_INSTALL_DIR or DSH_CHECK_HOST_FETCH, or use --fetch latest',
   )
 }
 
 /**
- * Install a DSH from the registry into a scratch directory and return it.
+ * Install a DSH from the registry into a throwaway directory and return it.
  *
  * This is what makes the audit usable where no DSH exists at all — CI, or any
  * machine that merely wants to know whether a release is still supported. The
@@ -103,24 +148,68 @@ function detectHost(explicit) {
  * an args array raises DEP0190 on modern Node — going through the script
  * satisfies both without a shell.
  */
+/**
+ * How to invoke npm from this process.
+ *
+ * Running npm through its own `npm-cli.js` avoids a shell, which is what makes
+ * it safe to pass an args array (a shell plus args is DEP0190 on modern Node).
+ * The trick is that the script's location differs by platform: a Windows
+ * install puts it beside `node.exe`, while a POSIX prefix puts it under
+ * `lib/node_modules`, and `actions/setup-node` uses that POSIX layout — so a
+ * hardcoded Windows path would break every CI run. Probe the known shapes, then
+ * fall back to PATH.
+ */
+function npmInvocation() {
+  const beside = dirname(process.execPath)
+  const candidates = [
+    process.env.npm_execpath,
+    join(beside, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    join(beside, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    join(beside, '..', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+  ].filter(candidate => typeof candidate === 'string' && candidate !== '')
+  for (const candidate of candidates) {
+    if (existsSync(candidate) && candidate.endsWith('.js')) {
+      return { command: process.execPath, args: [candidate], shell: false }
+    }
+  }
+  // Last resort: let the shell resolve npm from PATH. On Windows that means the
+  // `.cmd` shim, which refuses to spawn without a shell.
+  return {
+    command: process.platform === 'win32' ? 'npm.cmd' : 'npm',
+    args: [],
+    shell: process.platform === 'win32',
+  }
+}
+
 function fetchHost(spec) {
-  const directory = join(PACKAGE_DIR, 'node_modules', '.cache', 'check-host')
-  rmSync(directory, { recursive: true, force: true })
-  mkdirSync(directory, { recursive: true })
+  // The OS temp directory, not the repo. Installing a core pulls ~670 packages;
+  // keeping that under `node_modules/.cache` left a 1.1 GB tree behind on every
+  // machine that ever ran `--fetch`, invisible to git and slow enough to make an
+  // otherwise-green suite time out.
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-check-host-'))
+  const cleanup = () => rmSync(directory, { recursive: true, force: true })
   writeFileSync(join(directory, 'package.json'), '{"name":"check-host-probe","private":true}\n')
-  const npmCli = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  const npm = npmInvocation()
   console.log(`fetch   @deepseek-ai/dsh@${spec} (this can take a minute)`)
   const result = spawnSync(
-    process.execPath,
-    [npmCli, 'install', `@deepseek-ai/dsh@${spec}`, '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel', 'error'],
-    { cwd: directory, stdio: 'inherit' },
+    npm.command,
+    [...npm.args, 'install', `@deepseek-ai/dsh@${spec}`, '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel', 'error'],
+    { cwd: directory, stdio: 'inherit', shell: npm.shell },
   )
-  if (result.status !== 0) throw new Error(`could not install @deepseek-ai/dsh@${spec}`)
+  if (result.status !== 0) {
+    cleanup()
+    throw new Error(`could not install @deepseek-ai/dsh@${spec}`)
+  }
   const installed = join(directory, 'node_modules', '@deepseek-ai', 'dsh')
   if (!existsSync(join(installed, 'package.json'))) {
+    cleanup()
     throw new Error(`@deepseek-ai/dsh@${spec} installed without a readable manifest`)
   }
-  return installed
+  // The tree is only needed while the audit runs. Cleaning on `exit` keeps every
+  // return path (clean, mismatch, exit 3, thrown) from leaking it, rather than
+  // making each one remember.
+  process.on('exit', cleanup)
+  return { hostDir: installed, cleanup }
 }
 
 /** Read a package manifest, or undefined when it is not installed. */
@@ -233,9 +322,16 @@ async function auditSurface(hostDir) {
  * The match is tested with `test` rather than by comparing the rewritten string:
  * re-running against an already-migrated tree must be a no-op, not a failure.
  */
-function writeVersion(version, pins) {
+export function writeVersion(version, pins, bumpKind) {
   const manifest = JSON.parse(readFileSync(PACKAGE_JSON, 'utf8'))
   for (const { name } of pins) manifest.peerDependencies[name] = version
+  // Moving a pin without moving the version is how a fixed version number ends
+  // up describing two incompatible core lines: 0.7.9 is published against
+  // 0.2.1-rc.2, so republishing that number against a newer core would mean the
+  // same version installs two different peer contracts. The bump travels with
+  // the pins so they cannot drift apart.
+  const from = manifest.version
+  if (bumpKind !== undefined) manifest.version = bumpVersion(from, bumpKind)
   const nextManifest = `${JSON.stringify(manifest, null, 2)}\n`
 
   const pattern = /(expect\(pkg\.peerDependencies\[name\], `\$\{name\} missing from peerDependencies`\)\.toBe\(')[^']+('\))/
@@ -250,6 +346,7 @@ function writeVersion(version, pins) {
 
   writeFileSync(PACKAGE_JSON, nextManifest)
   writeFileSync(VERSION_SPEC, nextSpec)
+  return { from, to: manifest.version, bumped: manifest.version !== from }
 }
 
 /**
@@ -273,20 +370,23 @@ function hostSatisfies(hostDir) {
 async function main() {
   const options = parseArgs(process.argv.slice(2))
   if (options.help === true) {
-    console.log('usage: check-host-compat.mjs [--host <dsh package dir>] [--fetch <version|tag>] [--write]')
+    console.log('usage: check-host-compat.mjs [--host <dsh package dir>] [--fetch <version|tag>] [--write [--bump [patch|minor|major]]]')
     console.log('')
     console.log('  --host   audit a DSH already on disk')
     console.log('  --fetch  install that @deepseek-ai/dsh spec into a scratch dir and audit it')
     console.log('           (`latest` / `next` follow the dist-tags — use this where no DSH exists)')
+    console.log('  --write  move the exact pins to the audited core')
+    console.log('  --bump   also raise the package version (default patch); only when a pin moves')
     return 0
   }
 
   // `--host` wins: an explicit directory is always what the caller meant. A
   // `--fetch` failure surfaces as exit 2 through the catch below rather than
   // being mistaken for a compatibility verdict.
-  const hostDir = options.fetch !== undefined && options.host === undefined
+  const fetched = options.fetch !== undefined && options.host === undefined
     ? fetchHost(options.fetch)
-    : detectHost(options.host)
+    : undefined
+  const hostDir = fetched?.hostDir ?? detectHost(options.host)
   const hostVersion = manifestAt(hostDir)?.version
   if (hostVersion === undefined) throw new Error(`${hostDir} has no readable package.json`)
 
@@ -337,7 +437,14 @@ async function main() {
     // stale even when the manifest is already correct (a hand bump, or a bump
     // whose write got reverted), and skipping it would report a clean run while
     // the suite stays red for reasons the audit says nothing about.
+    //
+    // No version bump in this branch: nothing moved, so raising the version
+    // would manufacture a release out of a no-op. A tree whose pins are already
+    // right but whose version still collides is fixed deliberately, by hand.
     if (options.write === true) {
+      if (options.bump !== undefined) {
+        console.error('--bump ignored: no pin moved, so there is nothing to version')
+      }
       writeVersion(hostVersion, pins.filter(row => row.exact))
       console.log(`pins already match; refreshed the test expectations in tests/version.spec.ts to ${hostVersion}.`)
       return 0
@@ -351,7 +458,11 @@ async function main() {
     // `cordis: ^4.1.0`) to one version would silently narrow it.
     const movable = mismatched.filter(row => row.exact)
     const ranged = mismatched.filter(row => !row.exact)
-    if (movable.length > 0) writeVersion(hostVersion, movable)
+    let written
+    if (movable.length > 0) written = writeVersion(hostVersion, movable, options.bump)
+    if (written?.bumped === true) {
+      console.log(`package version ${written.from} -> ${written.to}`)
+    }
     if (ranged.length > 0) {
       console.error(`${ranged.length} ranged pin(s) do not admit the core and were left alone: `
         + ranged.map(row => `${row.name} (declared ${row.pinned}, host ${row.installed})`).join(', '))
@@ -369,9 +480,15 @@ async function main() {
   return 1
 }
 
-try {
-  process.exitCode = await main()
-} catch (error) {
-  console.error(`check:host ${error instanceof Error ? error.message : String(error)}`)
-  process.exitCode = 2
+// Run only when executed, so the pure helpers above can be unit-tested by
+// importing this module instead of re-reading it as text.
+const invokedDirectly = process.argv[1] !== undefined
+  && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+if (invokedDirectly) {
+  try {
+    process.exitCode = await main()
+  } catch (error) {
+    console.error(`check:host ${error instanceof Error ? error.message : String(error)}`)
+    process.exitCode = 2
+  }
 }

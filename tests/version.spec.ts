@@ -201,5 +201,64 @@ describe('peer manifest pins the verified DSH cores', () => {
       // The documented contract has to name it too, or the code is folklore.
       expect(source).toMatch(/3 pins were written but a ranged pin still needs a human/)
     })
+
+    it('installs a fetched core outside the repository and cleans it up', () => {
+      // A core install is ~670 packages / 1.1 GB. Keeping it under
+      // `node_modules/.cache` left that on disk after every `--fetch`, ignored
+      // by git but enough to make an otherwise-green suite time out. It now
+      // lands in the OS temp directory and is removed on exit.
+      const source = audit()
+      expect(source).toMatch(/mkdtempSync\(join\(tmpdir\(\)/)
+      expect(source).toContain("process.on('exit', cleanup)")
+      expect(source).not.toMatch(/node_modules', '\.cache'/)
+    })
+
+    it('finds npm on a POSIX prefix, not just beside node', () => {
+      // `actions/setup-node` installs npm at `<prefix>/lib/node_modules/npm`,
+      // while a Windows install keeps it beside `node.exe`. Probing only the
+      // Windows shape made `--fetch` fail on every Linux runner — invisible
+      // locally, fatal in the only place it runs unattended.
+      const source = audit()
+      expect(source).toContain("'..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'")
+      expect(source).toContain('npm_execpath')
+      // A PATH fallback has to exist for layouts neither probe matches.
+      expect(source).toMatch(/npm\.cmd/)
+    })
+  })
+})
+
+describe('version moves with the pins', () => {
+  it('bumps patch, minor and major as asked', async () => {
+    const { bumpVersion } = await import('../scripts/check-host-compat.mjs') as {
+      bumpVersion: (version: string, kind?: string) => string
+    }
+    expect(bumpVersion('0.7.9')).toBe('0.7.10')
+    expect(bumpVersion('0.7.9', 'patch')).toBe('0.7.10')
+    expect(bumpVersion('0.7.9', 'minor')).toBe('0.8.0')
+    expect(bumpVersion('0.7.9', 'major')).toBe('1.0.0')
+    // A published prerelease is superseded, not extended.
+    expect(bumpVersion('0.7.10-rc.1', 'patch')).toBe('0.7.11')
+  })
+
+  it('refuses to bump something that is not a version', async () => {
+    const { bumpVersion } = await import('../scripts/check-host-compat.mjs') as {
+      bumpVersion: (version: string, kind?: string) => string
+    }
+    expect(() => bumpVersion('not-a-version')).toThrow(/not a version/)
+    expect(() => bumpVersion('0.7.9', 'huge')).toThrow(/unknown bump kind/)
+  })
+
+  it('does not collide with a version already published against other pins', async () => {
+    // 0.7.9 is on npm pinned to DSH 0.2.1-rc.2. This tree targets a different
+    // core line, so reusing that number would mean one version installs two
+    // incompatible peer contracts depending on when it was fetched. The number
+    // has to differ; this test exists because the drift is invisible otherwise —
+    // every pin test above would still pass while the package identity lied.
+    const pkg = JSON.parse(
+      readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+    ) as { version: string, peerDependencies: Record<string, string> }
+    const core = pkg.peerDependencies['@deepseek-ai/dsh-llm'] ?? ''
+    expect(pkg.version, 'the published 0.7.9 belongs to DSH 0.2.1-rc.2').not.toBe('0.7.9')
+    expect(core).not.toBe('0.2.1-rc.2')
   })
 })

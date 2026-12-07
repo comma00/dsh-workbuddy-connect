@@ -9,9 +9,68 @@ npm 上最后一个版本是 `0.7.9`（2026-10-19）。本仓库从该版本接�
 
 ## [Unreleased]
 
-当前工作树相对 `0.7.9` 的改动，尚未提升版本号。
+本版把版本号推进到 **`0.7.10`**。
 
 ### 修复
+
+- **版本号随钉子一起动**（`package.json`、`scripts/check-host-compat.mjs`）
+  `0.7.9` 已发布在 npm 上，钉的是 DSH `0.2.1-rc.2`；而这份工作树早就搬到
+  `0.2.2-rc.5` 了，`version` 却一直是 `0.7.9`。这意味着同一个版本号会装着两套
+  互不兼容的 peer 契约，取决于用户什么时候装的。
+
+  `--write` 新增 `--bump [patch|minor|major]`，搬钉子的同时抬版本，两者不会再各自
+  漂移。默认 `patch`，因为本仓库先例如此（`0.7.6`→`0.7.7` 跨内核线也只走 patch）；
+  插件自身表面变化需显式 `minor`/`major`。
+
+  只有钉子**真的**被搬动时才抬版本：仅刷新测试字面量的空转不会制造一个发布。
+
+- **`--fetch` 不再在仓库里堆 1.1 GB**（`scripts/check-host-compat.mjs`）
+  原先把内核装进 `node_modules/.cache/check-host`，一次约 670 个包、实测 **1.13 GB**。
+  它被 git 忽略因而看不见，却足以让本来全绿的测试套因资源竞争而超时失败
+  （实测 7 个用例因此变红，清掉后立刻恢复）。
+
+  现在装进系统临时目录，并在进程退出时删除；`--fetch` 失败路径也会清理。
+
+- **`--fetch` 在 Linux 上根本跑不起来**（同上）
+  定位 npm 时把路径写死成「与 `node` 同级」，那只在 Windows 成立；
+  `actions/setup-node` 装的是 `<prefix>/lib/node_modules/npm`。也就是说这条唯一
+  无人值守运行的路径，在 CI 上必然失败而本地毫无征兆。
+
+  改为依次探测 `npm_execpath`、Windows 布局、POSIX 布局，全不中再退回 PATH。
+
+- **`DSH_CHECK_HOST_FETCH`：让 `pnpm run check` 拿到内核**（同上）
+  跑 `--fetch` 的进程一退出临时目录就删了，下一步的 `check:host` 什么也找不到，
+  CI 依旧 exit 2。新增该环境变量，`check:host` 自己在需要时拉取——一次，且自动清理。
+  本地已装宿主时不会触发下载。
+
+### 工具
+
+- **新增 `publish` 工作流**（`.github/workflows/publish.yml`）
+  发布与搬钉子分开：`host-watch` 只提 PR，合并不等于发布。release 发布时触发，
+  或手动 dry-run。
+
+  发布前必须过四道闸：`pnpm run check`（含核对、类型、测试、构建）；`lib/` 与
+  已提交源码一致（构建后若有 diff 就拒绝——「提交什么就发布什么」由此变为强制）；
+  该版本在 registry 上尚不存在；release tag 与 `package.json` 版本一致。
+  发布带 `--provenance`。
+
+- **`diagnostics` 默认 ref 改为 `main`，并测该 ref 自己钉的内核**
+  默认值原先冻在 `0.6.4` 的提交上，点「运行」测的是两个月前的代码。
+  现在同时也改为拉取**该 ref 声明的内核版本**而非 `latest`：否则对着旧 ref 必然
+  报红，把真正要诊断的失败淹掉。与 `latest` 的漂移由 `host-watch` 负责。
+
+- **`--bump` 不再只是文档承诺**（`tests/version.spec.ts`、`scripts/check-host-compat.d.mts`）
+  脚本改为可被导入（仅直接执行时运行主体），`bumpVersion` 因此有了真正的单元测试，
+  而不再只是 grep 源码文本。另加一条守卫：版本号不得与「已发布针对其它钉子的
+  0.7.9」相同——这条漂移此前对所有钉子测试都是隐形的。
+
+### 构建
+
+- `lib/` 已重建，三处产物内嵌版本号为 `0.7.10`，chunk 名为 `version-resolve-UdqLXBCI.js`。
+
+---
+
+### 修复（前一版未发布内容）
 
 - **适配 DSH 0.2.2-rc.5**（`package.json`、`tests/version.spec.ts`）
   内核从 `0.2.2-rc.1` 前进到 `0.2.2-rc.5`，六个精确钉子再次整份不匹配。
@@ -92,14 +151,14 @@ npm 上最后一个版本是 `0.7.9`（2026-10-19）。本仓库从该版本接�
   `corrinehu` 仓库。`author` 保留原署名，README 里历史版本的 issue / releases
   链接保持原样，它们记录的是上游历史。
 
-### 工具
+### 工具（0.2.2-rc.5 适配批次）
 
 - **`--fetch`：手边没有 DSH 也能核对，CI 不再必然报红**（`scripts/check-host-compat.mjs`）
   精确钉版的真正代价不是「要跑一条命令」，而是**得先有宿主**。CI 里没有任何 runner 装过
   DSH，而 `pnpm run check` 的第一环就是 `check:host`，于是流水线在第 1 步就以退出码 `2`
   断掉，后面全部不跑。
 
-  `--fetch <版本|tag>` 把指定内核装进 `node_modules/.cache/check-host` 再核对，用完即弃。
+  `--fetch <版本|tag>` 把指定内核装进系统临时目录再核对，用完即弃；`--host` 优先于它。
   传 `latest` / `next` 会跟随 dist-tag —— 这正是「上游动了而没人改过仓库」能被发现的原因。
   `--host` 优先于 `--fetch`，明确指定的目录不会被下载的顶掉。
 
@@ -158,7 +217,7 @@ npm 上最后一个版本是 `0.7.9`（2026-10-19）。本仓库从该版本接�
   这是静态核对——它 import 宿主库，但不挂载 Cordis 上下文，因此**不能替代**在
   新内核上真正跑一次。
 
-### 构建
+### 构建（0.2.2-rc.5 适配批次）
 
 - **`lib/` 需要重建**
   `src/adapter.ts` 有实质改动：`dsh-llm-pi-ai@0.2.2-rc.1` 把 `maxRequestImages` 与
