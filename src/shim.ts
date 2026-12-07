@@ -235,6 +235,8 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     const controller = new AbortController()
     req.on('close', () => controller.abort())
     let result = await client.chatStream(credential, prepared, controller.signal)
+    /** How many times the upstream was actually asked; 1 unless a resend happened. */
+    let attempts = 1
     for (const delayMs of REVIEW_RETRY_DELAYS_MS) {
       if (result.ok || controller.signal.aborted) break
       // Only the upstream's own "please resend" review answer is retried; a
@@ -245,6 +247,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       logger?.warn(`dsh-workbuddy-connect: upstream review asked for a resend (http ${result.status}); retrying in ${delayMs}ms`)
       await new Promise(resolve => setTimeout(resolve, delayMs))
       if (controller.signal.aborted) break
+      attempts += 1
       result = await client.chatStream(credential, prepared, controller.signal)
     }
 
@@ -257,9 +260,15 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       // session_dead, so genuine auth errors stay recognisable. Known
       // residue: an extracted display text that itself names 403 still trips
       // the host heuristic; the real text wins over hiding the number.
+      //
+      // The attempt count is part of the message so a resend that did not help
+      // is visible in the error itself. Without it the response looks identical
+      // whether the shim tried once or three times, which left "the retry does
+      // not work" and "the retry never ran" indistinguishable from the outside.
+      const attemptNote = attempts > 1 ? `, ${attempts} attempts` : ''
       const statusNote = (result.status === 401 || result.status === 403) && result.kind !== 'session_dead'
         ? ''
-        : ` (http ${result.status})`
+        : ` (http ${result.status}${attemptNote})`
       writeOpenAIError(
         res,
         KIND_STATUS[result.kind],

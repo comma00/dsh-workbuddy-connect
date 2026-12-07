@@ -445,7 +445,7 @@ describe('upstream review answer that asks for a resend', () => {
   const REVIEW_BODY = JSON.stringify({ displayMsg: { zh: '请求被拦截，请重新发送' } })
 
   /** Post one chat turn and return the response plus how many upstream calls it took. */
-  async function send(upstream: () => WorkBuddyChatResult): Promise<{ status: number, calls: number }> {
+  async function send(upstream: () => WorkBuddyChatResult): Promise<{ status: number, calls: number, text: string }> {
     const harness = await startShim(upstream)
     const response = await fetch(`${harness.shim.baseUrl()}/v1/chat/completions`, {
       method: 'POST',
@@ -453,8 +453,8 @@ describe('upstream review answer that asks for a resend', () => {
       body: JSON.stringify({ model: 'hy3', messages: [{ role: 'user', content: 'hi' }] }),
     })
     const status = response.status
-    await response.text()
-    return { status, calls: harness.upstreamBodies.length }
+    const text = await response.text()
+    return { status, calls: harness.upstreamBodies.length, text }
   }
 
   it('resends after a review rejection and reports the answer that finally arrives', async () => {
@@ -477,10 +477,24 @@ describe('upstream review answer that asks for a resend', () => {
   it('gives up after the bounded number of resends', async () => {
     // Two retries after the first attempt: the loop must terminate on its own
     // rather than resending until something changes.
-    const { status, calls } = await send(() => ({ ok: false, status: 400, kind: 'client', message: REVIEW_BODY }))
+    const { status, calls, text } = await send(() => ({ ok: false, status: 400, kind: 'client', message: REVIEW_BODY }))
     expect(calls).toBe(3)
     expect(status).toBe(400)
+    // The count is visible to the caller. Without it a blocked-after-retrying
+    // failure reads exactly like a blocked-on-first-try one, and there is no way
+    // to tell from the outside whether the resend ever happened.
+    expect(text).toContain('3 attempts')
   }, 15_000)
+
+  it('omits the attempt note when nothing was retried', async () => {
+    const { text } = await send(() => ({
+      ok: false,
+      status: 400,
+      kind: 'client',
+      message: JSON.stringify({ msg: 'unknown model: nope' }),
+    }))
+    expect(text).not.toContain('attempts')
+  })
 
   it('does not resend an ordinary 400 that the wording never invited', async () => {
     const { status, calls } = await send(() => ({
