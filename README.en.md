@@ -11,9 +11,15 @@ Brings the models available in your signed-in WorkBuddy / WorkBuddy AI desktop a
 > imports still exist. `--write` moves the pins once the audit passes.
 >
 > No DSH to hand is no obstacle: `pnpm run check:host --fetch latest` installs a throwaway
-> core and audits against it. A daily `host-watch` workflow does the same, moves the exact
-> pins, runs the suite, and opens a pull request — only a ranged pin (such as `cordis`) still
-> needs a person, and that case goes red with an explanation instead.
+> core and audits against it, then removes it. A daily `host-watch` workflow does the same,
+> moves the exact pins, bumps the version, runs the suite, and opens a pull request — only a
+> ranged pin (such as `cordis`) still needs a person, and that case goes red with an
+> explanation instead.
+>
+> **The version travels with the pins**: `--write --bump` raises `package.json` in the same
+> write, so the two cannot drift apart. Publishing is a separate step, handled by the
+> `publish` workflow, which refuses an already-published version, a tag that disagrees with
+> the manifest, or a `lib/` that no longer matches the committed source.
 
 ## Install
 
