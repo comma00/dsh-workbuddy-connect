@@ -496,6 +496,38 @@ describe('upstream review answer that asks for a resend', () => {
     expect(text).not.toContain('attempts')
   })
 
+  it('does not resend a rejection the upstream named with a code', async () => {
+    // 「请求被拦截，请重新发送」 is the display text of several different
+    // rejections. When one of them carries a code it has named the condition —
+    // `11-128` is the missing conversation-channel header (issue #139) — and
+    // resending the same bytes cannot satisfy it, so an attempt is wasted
+    // latency on an error the user has to see anyway.
+    const coded = JSON.stringify({
+      code: '11-128',
+      msg: 'conversation id missing',
+      displayMsg: { zh: '请求被拦截，请重新发送' },
+    })
+    const { status, calls, text } = await send(() => ({ ok: false, status: 400, kind: 'client', message: coded }))
+    expect(calls).toBe(1)
+    expect(status).toBe(400)
+    // The code is what makes the failure diagnosable: without it this sentence
+    // looks identical to a review answer that genuinely invited a resend.
+    expect(text).toContain('11-128')
+    expect(text).toContain('conversation id missing')
+  })
+
+  it('leaves other error texts free of the code note', async () => {
+    // Only the ambiguous sentence grows the code; everything else stays
+    // byte-identical, because the host classifies these strings by their text.
+    const { text } = await send(() => ({
+      ok: false,
+      status: 403,
+      kind: 'client',
+      message: JSON.stringify({ code: 11140, msg: 'request illegal', displayMsg: { zh: 'HTTP 403：访问受限，请稍后重试' } }),
+    }))
+    expect(text).not.toContain('11140')
+  })
+
   it('does not resend an ordinary 400 that the wording never invited', async () => {
     const { status, calls } = await send(() => ({
       ok: false,

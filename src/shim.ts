@@ -21,7 +21,7 @@ import { Readable } from 'node:stream'
 import type { WorkBuddyCredentialStore } from './auth.ts'
 import type { WorkBuddyCatalog } from './catalog.ts'
 import { bindToUsablePort, hostIsLoopback, originIsLoopback } from './loopback.ts'
-import { extractDisplayErrorMessage, prepareChatBody, WorkBuddyUpstreamClient, type UpstreamErrorKind } from './upstream.ts'
+import { extractDisplayErrorMessage, extractErrorCode, prepareChatBody, WorkBuddyUpstreamClient, type UpstreamErrorKind } from './upstream.ts'
 
 /** Minimal logger surface the plugin context already provides. */
 export interface ShimLogger {
@@ -71,6 +71,17 @@ const REVIEW_RETRY_DELAYS_MS = [300, 900] as const
 
 /** The upstream's own wording for a review rejection that invites a resend. */
 const REVIEW_RESEND_MARKER = '请重新发送'
+
+/**
+ * The `code` the gateway returns when the conversation-channel headers are
+ * missing (issue #139).
+ *
+ * It shares the 「请求被拦截，请重新发送」 display text with other rejections, but it
+ * is not a review answer that invites another try: it says a required header did
+ * not arrive, and resending the same bytes cannot supply it. Retrying it only
+ * delays the error the user has to see.
+ */
+const CONVERSATION_ID_MISSING_CODE = '11-128'
 
 /** Chat-completion POSTs must carry a JSON body type (simple-request CSRF drops here). */
 function isJsonContentType(req: IncomingMessage): boolean {
@@ -244,6 +255,9 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       if (result.status !== 400 || result.kind !== 'client') break
       const reviewDetail = extractDisplayErrorMessage(result.message) ?? result.message
       if (!reviewDetail.includes(REVIEW_RESEND_MARKER)) break
+      // A named structural rejection is deterministic; only the un-coded
+      // "please resend" answer is worth another attempt.
+      if ((extractErrorCode(result.message) ?? '').startsWith(CONVERSATION_ID_MISSING_CODE)) break
       logger?.warn(`dsh-workbuddy-connect: upstream review asked for a resend (http ${result.status}); retrying in ${delayMs}ms`)
       await new Promise(resolve => setTimeout(resolve, delayMs))
       if (controller.signal.aborted) break
@@ -253,6 +267,12 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
 
     if (!result.ok) {
       const detail = extractDisplayErrorMessage(result.message) ?? result.message.slice(0, 400)
+      // Only the ambiguous sentence carries the upstream's code. That wording is
+      // the user-facing text for several distinct rejections (a missing
+      // conversation header among them), so a report of it cannot be diagnosed
+      // without the code. Every other message keeps its exact existing text.
+      const code = detail.includes(REVIEW_RESEND_MARKER) ? extractErrorCode(result.message) : undefined
+      const codeNote = code === undefined ? '' : ` [${code}]`
       // The host adapter classifies any error text containing a bare
       // `401`/`403` word as AUTH, which would mask business errors (safety
       // review, illegal request) behind an "invalid API key" banner. Only
@@ -273,7 +293,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
         res,
         KIND_STATUS[result.kind],
         result.kind,
-        `workbuddy upstream ${result.kind}${statusNote}: ${detail}`,
+        `workbuddy upstream ${result.kind}${statusNote}: ${detail}${codeNote}`,
       )
       return
     }

@@ -404,6 +404,39 @@ export function extractDisplayErrorMessage(body: string): string | undefined {
   return undefined
 }
 
+/**
+ * The machine-readable `code`/`msg` an upstream error body carries, if any.
+ *
+ * `extractDisplayErrorMessage` deliberately returns only the human-facing text,
+ * which is right for the user but useless for diagnosis: several distinct
+ * upstream rejections share one display string. The 400 that omits the
+ * conversation-channel trio, for instance, shows 「请求被拦截，请重新发送」 to the
+ * user, and so does anything else the gateway refuses to elaborate on. Without
+ * the code, a report of that sentence cannot be told apart from a genuinely
+ * different failure.
+ *
+ * @returns `code: msg` (for example `11-128: conversation id missing`), or
+ *   undefined when the body is neither JSON nor carries either field.
+ */
+export function extractErrorCode(body: string): string | undefined {
+  const trimmed = body.trim()
+  if (!trimmed.startsWith('{')) return undefined
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+    const obj = parsed as Record<string, unknown>
+    const code = typeof obj['code'] === 'string' || typeof obj['code'] === 'number'
+      ? String(obj['code'])
+      : undefined
+    const message = typeof obj['msg'] === 'string' && obj['msg'].trim() !== '' ? obj['msg'].trim() : undefined
+    if (code === undefined && message === undefined) return undefined
+    if (code === undefined) return message
+    return message === undefined ? code : `${code}: ${message}`
+  } catch {
+    return undefined
+  }
+}
+
 /** Region for a login domain; an empty domain means CN (matching upstream tooling). */
 export function regionOf(domain: string): WorkBuddyRegion {
   const lowered = domain.trim().toLowerCase()
