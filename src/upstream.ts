@@ -236,6 +236,16 @@ const CLIENT_UA = 'CLI/2.63.2 CodeBuddy/2.63.2'
 const JSON_TIMEOUT_MS = 30_000
 const ERROR_BODY_LIMIT = 4096
 
+/**
+ * Largest rejected request body worth keeping for a replay.
+ *
+ * A real chat turn can legitimately reach a few megabytes (long history plus
+ * tool schemas), so this is deliberately generous: the point of the capture is
+ * to reproduce the refusal exactly, and a body that cannot be replayed answers
+ * nothing. It bounds one file, not the directory.
+ */
+const BODY_CAPTURE_LIMIT = 16 * 1024 * 1024
+
 /** Insufficient-credit markers, ASCII lowercase plus the original Chinese. */
 const HARD_CREDIT_MARKERS: readonly string[] = [
   'insufficient credit', 'no credit', 'credit exhausted', 'credits exhausted', 'out of credit',
@@ -583,6 +593,16 @@ function captureRejectedChat(
       status: details.status,
       requestHeaders: headers,
       requestBodyBytes: Buffer.byteLength(details.requestBody, 'utf8'),
+      // The whole body is kept when it fits: a rejected request is only worth
+      // capturing if it can be replayed byte for byte, and every property that
+      // could be checked without it — headers, model, size, message shape — has
+      // already been ruled out. Beyond this cap the head is what remains.
+      requestBody: details.requestBody.length <= BODY_CAPTURE_LIMIT
+        ? details.requestBody
+        : undefined,
+      requestBodyTruncatedAt: details.requestBody.length <= BODY_CAPTURE_LIMIT
+        ? undefined
+        : BODY_CAPTURE_LIMIT,
       requestBodyHead: details.requestBody.slice(0, 8_000),
       responseBody: details.responseBody.slice(0, 4_000),
     }

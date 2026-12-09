@@ -923,11 +923,15 @@ describe('rejected chat capture', () => {
       url: string
       requestHeaders: Record<string, string>
       requestBodyBytes: number
+      requestBody?: string
       responseBody: string
     }
     expect(record.status).toBe(400)
     expect(record.url).toContain('/v2/chat/completions')
     expect(record.requestHeaders['Authorization']).toBe('(redacted)')
+    // The whole body is kept: a capture that cannot be replayed byte for byte
+    // answers nothing about a refusal that depends on the request itself.
+    expect(record.requestBody).toContain('hy4std')
     // The conversation-channel ids are the whole point of the capture: they are
     // what the gateway judges, and they are not secret.
     expect(record.requestHeaders['X-Conversation-ID']).toBeTruthy()
