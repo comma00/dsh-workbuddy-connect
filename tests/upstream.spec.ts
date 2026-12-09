@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { WorkBuddyCredential } from '../src/auth.ts'
 import { FALLBACK_WORKBUDDY_MODELS } from '../src/catalog.ts'
-import { classifyUpstreamError, extractDisplayErrorMessage, normalizeCredits, parseModelCatalog, WorkBuddyUpstreamClient } from '../src/upstream.ts'
+import { classifyUpstreamError, extractDisplayErrorMessage, foldSystemMessagesForCn, normalizeCredits, parseModelCatalog, prepareCnChatBody, WorkBuddyUpstreamClient } from '../src/upstream.ts'
 
 /**
  * Offline unit tests for WorkBuddyUpstreamClient, mocking the global `fetch`
@@ -1004,5 +1004,75 @@ describe('rejected chat capture via marker file', () => {
     await client.chatStream(CREDENTIAL, '{"model":"hy4std","messages":[]}', new AbortController().signal)
     await expect(readdir(join(home, 'captures'))).rejects.toThrow()
     await rm(home, { recursive: true, force: true })
+  })
+})
+
+describe('CN system-role folding', () => {
+  // Measured 2026-12-09: the CN gateway answers 400 / 11128 for the harness's
+  // system prompt and accepts the identical text as a user message. It scores
+  // system content rather than matching a fixed string — the same prompt fails
+  // as `system` and passes as `user`, and shortening it moves the boundary one
+  // character at a time. Folding is how an endpoint without a usable system role
+  // is normally handled.
+  const PROMPT = 'You are an AI agent powered by DeepSeek Harness.\n\nYou are a coding agent.'
+  const body = () => JSON.stringify({
+    model: 'hy4std',
+    messages: [
+      { role: 'system', content: PROMPT },
+      { role: 'user', content: 'the user turn' },
+    ],
+  })
+
+  afterEach(() => { vi.unstubAllEnvs() })
+
+  it('folds the system prompt into the first user turn, verbatim', () => {
+    const prepared = JSON.parse(prepareCnChatBody(body())) as { messages: { role: string, content: string }[] }
+    expect(prepared.messages.some(message => message.role === 'system')).toBe(false)
+    const first = prepared.messages[0]!
+    expect(first.role).toBe('user')
+    // The instructions survive character for character, ahead of the turn.
+    expect(first.content).toBe(`${PROMPT}\n\nthe user turn`)
+  })
+
+  it('merges several system messages in order and keeps the rest untouched', () => {
+    const source = JSON.stringify({
+      model: 'hy4std',
+      messages: [
+        { role: 'system', content: 'first instruction' },
+        { role: 'user', content: 'hello' },
+        { role: 'system', content: 'second instruction' },
+        { role: 'assistant', content: 'reply' },
+      ],
+    })
+    const prepared = JSON.parse(prepareCnChatBody(source)) as { messages: { role: string, content: string }[] }
+    expect(prepared.messages.map(message => message.role)).toEqual(['user', 'assistant'])
+    expect(prepared.messages[0]!.content).toBe('first instruction\n\nsecond instruction\n\nhello')
+    expect(prepared.messages[1]!.content).toBe('reply')
+  })
+
+  it('creates a user turn when the conversation has none', () => {
+    const source = JSON.stringify({ model: 'hy4std', messages: [{ role: 'system', content: 'only instructions' }] })
+    const prepared = JSON.parse(prepareCnChatBody(source)) as { messages: { role: string, content: string }[] }
+    expect(prepared.messages).toEqual([{ role: 'user', content: 'only instructions' }])
+  })
+
+  it('flattens structured system content without losing text', () => {
+    const source = JSON.stringify({
+      model: 'hy4std',
+      messages: [{ role: 'system', content: [{ type: 'text', text: 'part one' }, { type: 'text', text: 'part two' }] }],
+    })
+    const prepared = JSON.parse(prepareCnChatBody(source)) as { messages: { content: string }[] }
+    expect(prepared.messages[0]!.content).toBe('part one\n\npart two')
+  })
+
+  it('can be switched off to keep the system role', () => {
+    vi.stubEnv('DSH_WORKBUDDY_KEEP_SYSTEM_ROLE', '1')
+    const prepared = JSON.parse(prepareCnChatBody(body())) as { messages: { role: string }[] }
+    expect(prepared.messages[0]!.role).toBe('system')
+  })
+
+  it('reports whether it changed anything', () => {
+    expect(foldSystemMessagesForCn({ messages: [{ role: 'system', content: PROMPT }] })).toBe(true)
+    expect(foldSystemMessagesForCn({ messages: [{ role: 'user', content: 'hi' }] })).toBe(false)
   })
 })

@@ -196,7 +196,12 @@ describe('prepareCnChatBody effort handling (issue #87)', () => {
     const out = JSON.parse(prepareCnChatBody(prepared))
     // Still normalised exactly once, and no longer carrying the spelling.
     expect(out['stream']).toBe(true)
-    expect(out['messages'][0].role).toBe('system')
+    // `prepareChatBody` turned the adapter's `developer` role into `system`;
+    // the CN endpoint then folds system content into the first user turn
+    // (11128 — see `foldSystemMessagesForCn`), so the role here is `user` and
+    // the instructions ride ahead of the turn verbatim.
+    expect(out['messages'][0].role).toBe('user')
+    expect(out['messages'][0].content).toBe('sys\n\nhi')
     expect('reasoning_effort' in out).toBe(false)
   })
 
