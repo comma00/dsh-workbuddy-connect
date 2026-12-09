@@ -73,15 +73,16 @@ const REVIEW_RETRY_DELAYS_MS = [300, 900] as const
 const REVIEW_RESEND_MARKER = '请重新发送'
 
 /**
- * The `code` the gateway returns when the conversation-channel headers are
- * missing (issue #139).
+ * The gateway's code for a request it will not accept from this channel.
  *
- * It shares the 「请求被拦截，请重新发送」 display text with other rejections, but it
- * is not a review answer that invites another try: it says a required header did
- * not arrive, and resending the same bytes cannot supply it. Retrying it only
- * delays the error the user has to see.
+ * `11128` covers more than the missing conversation-channel header that first
+ * documented it (issue #139): the current answer pairs it with
+ * `msg: "Illegal API invocation from an unapproved channel"` while still
+ * displaying 「请求被拦截，请重新发送」. Either way the request never reached the
+ * model, so resending the same bytes cannot produce an answer and only delays
+ * the failure the user has to see.
  */
-const CONVERSATION_ID_MISSING_CODE = '11-128'
+const UNAPPROVED_CHANNEL_CODE = '11128'
 
 /** Chat-completion POSTs must carry a JSON body type (simple-request CSRF drops here). */
 function isJsonContentType(req: IncomingMessage): boolean {
@@ -257,7 +258,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       if (!reviewDetail.includes(REVIEW_RESEND_MARKER)) break
       // A named structural rejection is deterministic; only the un-coded
       // "please resend" answer is worth another attempt.
-      if ((extractErrorCode(result.message) ?? '').startsWith(CONVERSATION_ID_MISSING_CODE)) break
+      if ((extractErrorCode(result.message) ?? '').startsWith(UNAPPROVED_CHANNEL_CODE)) break
       logger?.warn(`dsh-workbuddy-connect: upstream review asked for a resend (http ${result.status}); retrying in ${delayMs}ms`)
       await new Promise(resolve => setTimeout(resolve, delayMs))
       if (controller.signal.aborted) break
