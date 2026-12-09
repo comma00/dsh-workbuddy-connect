@@ -886,3 +886,63 @@ describe('auth-failure classification beside the status-note policy (PR #58 revi
     expect(classifyUpstreamError(200, JSON.stringify({ code: 12153 }))).toBe('session_dead')
   })
 })
+
+describe('rejected chat capture', () => {
+  const SECRET = 'SECRET-TOKEN-do-not-leak'
+  const CODED: WorkBuddyCredential = { ...CREDENTIAL, accessToken: SECRET }
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    delete process.env['DSH_WORKBUDDY_CAPTURE_DIR']
+  })
+
+  it('records a refused request, with the token redacted', async () => {
+    // `11128 / unapproved channel` could not be reproduced outside the running
+    // plugin, so the diagnosis has to come from what it actually sent. The
+    // capture exists for that; it must not become a way to leak the credential.
+    const { mkdtemp, readdir, readFile } = await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const dir = await mkdtemp(join(tmpdir(), 'wb-capture-'))
+    process.env['DSH_WORKBUDDY_CAPTURE_DIR'] = dir
+    vi.stubGlobal('fetch', vi.fn(async () => fakeResponse(
+      JSON.stringify({ code: 11128, msg: 'Illegal API invocation from an unapproved channel' }),
+      false,
+      400,
+    )))
+    const client = new WorkBuddyUpstreamClient()
+    const result = await client.chatStream(CODED, '{"model":"hy4std","messages":[]}', new AbortController().signal)
+    expect(result.ok).toBe(false)
+
+    const files = await readdir(dir)
+    expect(files).toHaveLength(1)
+    const text = await readFile(join(dir, files[0]!), 'utf8')
+    expect(text).not.toContain(SECRET)
+    const record = JSON.parse(text) as {
+      status: number
+      url: string
+      requestHeaders: Record<string, string>
+      requestBodyBytes: number
+      responseBody: string
+    }
+    expect(record.status).toBe(400)
+    expect(record.url).toContain('/v2/chat/completions')
+    expect(record.requestHeaders['Authorization']).toBe('(redacted)')
+    // The conversation-channel ids are the whole point of the capture: they are
+    // what the gateway judges, and they are not secret.
+    expect(record.requestHeaders['X-Conversation-ID']).toBeTruthy()
+    expect(record.requestBodyBytes).toBeGreaterThan(0)
+    expect(record.responseBody).toContain('11128')
+    const { rm } = await import('node:fs/promises')
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  it('runs without a capture directory', async () => {
+    // The capture is strictly opt-in: with no directory configured, a refused
+    // turn behaves exactly as before.
+    vi.stubGlobal('fetch', vi.fn(async () => fakeResponse('{"code":11128}', false, 400)))
+    const client = new WorkBuddyUpstreamClient()
+    await expect(client.chatStream(CODED, '{"model":"hy4std","messages":[]}', new AbortController().signal))
+      .resolves.toMatchObject({ ok: false, status: 400 })
+  })
+})

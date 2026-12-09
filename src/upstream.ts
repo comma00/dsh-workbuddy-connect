@@ -8,6 +8,8 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { appUserAgent, resolveAppVersion, type AppVersionInfo } from './app-version.ts'
 import { chatUserAgent, fallbackChatIdentity, resolveChatIdentity, type ChatIdentity } from './client-identity.ts'
 import type { WorkBuddyCredential } from './auth.ts'
@@ -523,6 +525,51 @@ function chatHeaders(credential: WorkBuddyCredential, userAgent: string, clientV
   return headers
 }
 
+/**
+ * Dump one rejected chat request for diagnosis, when a directory is configured.
+ *
+ * `11128 / "Illegal API invocation from an unapproved channel"` could not be
+ * reproduced from a separate process with the same credential, headers, body
+ * and models — so the evidence that matters is what the *running* plugin sent at
+ * the moment it was refused. This records exactly that, and nothing else: it is
+ * opt-in through `DSH_WORKBUDDY_CAPTURE_DIR`, fires only on a non-2xx answer,
+ * redacts every credential-bearing header, and swallows its own errors so a
+ * debugging aid can never break a turn.
+ */
+function captureRejectedChat(
+  directory: string | undefined,
+  details: {
+    url: string
+    requestHeaders: Record<string, string>
+    requestBody: string
+    status: number
+    responseBody: string
+    region: WorkBuddyRegion
+  },
+): void {
+  if (directory === undefined || directory === '') return
+  try {
+    const secretHeader = /^(?:authorization|cookie|acp-session-token|x-refresh-token|x-auth-refresh-source)$/i
+    const headers = Object.fromEntries(
+      Object.entries(details.requestHeaders).map(([name, value]) => [name, secretHeader.test(name) ? '(redacted)' : value]),
+    )
+    const record = {
+      capturedAt: new Date().toISOString(),
+      url: details.url,
+      region: details.region,
+      status: details.status,
+      requestHeaders: headers,
+      requestBodyBytes: Buffer.byteLength(details.requestBody, 'utf8'),
+      requestBodyHead: details.requestBody.slice(0, 8_000),
+      responseBody: details.responseBody.slice(0, 4_000),
+    }
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(join(directory, `chat-rejected-${Date.now()}.json`), JSON.stringify(record, null, 2))
+  } catch {
+    // Never let diagnostics change the outcome of a user's turn.
+  }
+}
+
 /** Refresh-endpoint headers; X-Refresh-Token appears here and nowhere else. */
 function refreshHeaders(credential: WorkBuddyCredential): Record<string, string> {
   const headers: Record<string, string> = {
@@ -869,12 +916,18 @@ export class WorkBuddyUpstreamClient {
       identity = fallbackChatIdentity(region)
       userAgent = chatUserAgent(identity, region)
     }
+    const url = `${chatBase(credential)}/v2/chat/completions`
+    const requestHeaders: Record<string, string> = {
+      ...chatHeaders(credential, userAgent, identity.clientVersion),
+      'Authorization': `Bearer ${credential.accessToken}`,
+    }
+    const requestBody = region === 'global' ? prepareInternationalChatBody(bodyJson) : prepareCnChatBody(bodyJson)
     let response: Response
     try {
-      response = await fetch(`${chatBase(credential)}/v2/chat/completions`, {
+      response = await fetch(url, {
         method: 'POST',
-        headers: { ...chatHeaders(credential, userAgent, identity.clientVersion), 'Authorization': `Bearer ${credential.accessToken}` },
-        body: region === 'global' ? prepareInternationalChatBody(bodyJson) : prepareCnChatBody(bodyJson),
+        headers: requestHeaders,
+        body: requestBody,
         ...signal === undefined ? {} : { signal },
       })
     } catch (error: unknown) {
@@ -882,6 +935,14 @@ export class WorkBuddyUpstreamClient {
     }
     if (response.ok) return { ok: true, response }
     const text = (await response.text()).slice(0, ERROR_BODY_LIMIT)
+    captureRejectedChat(process.env.DSH_WORKBUDDY_CAPTURE_DIR, {
+      url,
+      requestHeaders,
+      requestBody,
+      status: response.status,
+      responseBody: text,
+      region,
+    })
     return {
       ok: false,
       status: response.status,
