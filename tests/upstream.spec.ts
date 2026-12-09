@@ -946,3 +946,47 @@ describe('rejected chat capture', () => {
       .resolves.toMatchObject({ ok: false, status: 400 })
   })
 })
+
+describe('rejected chat capture via marker file', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
+  })
+
+  it('honours a marker in DSH_HOME when no environment variable is set', async () => {
+    // The environment variable cannot always reach the process: a launcher that
+    // starts DSH on the user's behalf does not inherit a `set` typed elsewhere.
+    // The marker is the same opt-in without depending on the shell.
+    const { mkdtemp, mkdir, readdir, readFile, writeFile, rm } = await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const home = await mkdtemp(join(tmpdir(), 'wb-home-'))
+    await writeFile(join(home, 'capture-chat-rejections'), '')
+    vi.stubEnv('DSH_HOME', home)
+    delete process.env['DSH_WORKBUDDY_CAPTURE_DIR']
+
+    vi.stubGlobal('fetch', vi.fn(async () => fakeResponse('{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}', false, 400)))
+    const client = new WorkBuddyUpstreamClient()
+    await client.chatStream(CREDENTIAL, '{"model":"hy4std","messages":[]}', new AbortController().signal)
+
+    const files = await readdir(join(home, 'captures'))
+    expect(files).toHaveLength(1)
+    const text = await readFile(join(home, 'captures', files[0]!), 'utf8')
+    expect(JSON.parse(text)).toMatchObject({ status: 400 })
+    await rm(home, { recursive: true, force: true })
+  })
+
+  it('stays off when neither the marker nor the variable is present', async () => {
+    const { mkdtemp, readdir, rm } = await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const home = await mkdtemp(join(tmpdir(), 'wb-home-'))
+    vi.stubEnv('DSH_HOME', home)
+    delete process.env['DSH_WORKBUDDY_CAPTURE_DIR']
+    vi.stubGlobal('fetch', vi.fn(async () => fakeResponse('{"code":11128}', false, 400)))
+    const client = new WorkBuddyUpstreamClient()
+    await client.chatStream(CREDENTIAL, '{"model":"hy4std","messages":[]}', new AbortController().signal)
+    await expect(readdir(join(home, 'captures'))).rejects.toThrow()
+    await rm(home, { recursive: true, force: true })
+  })
+})

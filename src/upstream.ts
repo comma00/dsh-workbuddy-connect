@@ -8,7 +8,8 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { appUserAgent, resolveAppVersion, type AppVersionInfo } from './app-version.ts'
 import { chatUserAgent, fallbackChatIdentity, resolveChatIdentity, type ChatIdentity } from './client-identity.ts'
@@ -526,15 +527,37 @@ function chatHeaders(credential: WorkBuddyCredential, userAgent: string, clientV
 }
 
 /**
+ * Where a rejected chat request should be recorded, if anywhere.
+ *
+ * `DSH_WORKBUDDY_CAPTURE_DIR` is the direct switch. A marker file is honoured
+ * too because the environment variable cannot always be delivered: a launcher
+ * that starts DSH on the user's behalf does not inherit a `set` typed into
+ * another window, which leaves the switch looking enabled while the plugin sees
+ * nothing. Touching `<DSH_HOME>/capture-chat-rejections` needs no shell and
+ * survives restarts, and the marker is as explicit an opt-in as the variable.
+ */
+function captureDirectory(): string | undefined {
+  const configured = process.env['DSH_WORKBUDDY_CAPTURE_DIR']
+  if (configured !== undefined && configured !== '') return configured
+  try {
+    const home = process.env['DSH_HOME'] ?? join(homedir(), '.dsh')
+    if (existsSync(join(home, 'capture-chat-rejections'))) return join(home, 'captures')
+  } catch {
+    // Fall through to "no capture".
+  }
+  return undefined
+}
+
+/**
  * Dump one rejected chat request for diagnosis, when a directory is configured.
  *
  * `11128 / "Illegal API invocation from an unapproved channel"` could not be
  * reproduced from a separate process with the same credential, headers, body
  * and models — so the evidence that matters is what the *running* plugin sent at
  * the moment it was refused. This records exactly that, and nothing else: it is
- * opt-in through `DSH_WORKBUDDY_CAPTURE_DIR`, fires only on a non-2xx answer,
- * redacts every credential-bearing header, and swallows its own errors so a
- * debugging aid can never break a turn.
+ * opt-in through `DSH_WORKBUDDY_CAPTURE_DIR` or the marker file above, fires
+ * only on a non-2xx answer, redacts every credential-bearing header, and
+ * swallows its own errors so a debugging aid can never break a turn.
  */
 function captureRejectedChat(
   directory: string | undefined,
@@ -935,7 +958,7 @@ export class WorkBuddyUpstreamClient {
     }
     if (response.ok) return { ok: true, response }
     const text = (await response.text()).slice(0, ERROR_BODY_LIMIT)
-    captureRejectedChat(process.env.DSH_WORKBUDDY_CAPTURE_DIR, {
+    captureRejectedChat(captureDirectory(), {
       url,
       requestHeaders,
       requestBody,
