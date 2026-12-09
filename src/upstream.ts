@@ -8,7 +8,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { appUserAgent, resolveAppVersion, type AppVersionInfo } from './app-version.ts'
@@ -581,35 +581,65 @@ function captureRejectedChat(
   },
 ): void {
   if (directory === undefined || directory === '') return
+  const secretHeader = /^(?:authorization|cookie|acp-session-token|x-refresh-token|x-auth-refresh-source)$/i
+  const headers = Object.fromEntries(
+    Object.entries(details.requestHeaders).map(([name, value]) => [name, secretHeader.test(name) ? '(redacted)' : value]),
+  )
+  const bodyKept = details.requestBody.length <= BODY_CAPTURE_LIMIT
+  const record = {
+    capturedAt: new Date().toISOString(),
+    url: details.url,
+    region: details.region,
+    status: details.status,
+    requestHeaders: headers,
+    requestBodyBytes: Buffer.byteLength(details.requestBody, 'utf8'),
+    // The whole body is kept when it fits: a rejected request is only worth
+    // capturing if it can be replayed byte for byte, and every property that
+    // could be checked without it — headers, model, size, message shape — has
+    // already been ruled out. Beyond this cap the head is what remains.
+    requestBody: bodyKept ? details.requestBody : undefined,
+    requestBodyTruncatedAt: bodyKept ? undefined : BODY_CAPTURE_LIMIT,
+    requestBodyHead: details.requestBody.slice(0, 8_000),
+    responseBody: details.responseBody.slice(0, 4_000),
+    /** Filled in by {@link captureReplay} once the same bytes are re-sent. */
+    replay: undefined as undefined | { status: number, responseBody: string },
+  }
+  const file = join(directory, `chat-rejected-${Date.now()}.json`)
   try {
-    const secretHeader = /^(?:authorization|cookie|acp-session-token|x-refresh-token|x-auth-refresh-source)$/i
-    const headers = Object.fromEntries(
-      Object.entries(details.requestHeaders).map(([name, value]) => [name, secretHeader.test(name) ? '(redacted)' : value]),
-    )
-    const record = {
-      capturedAt: new Date().toISOString(),
-      url: details.url,
-      region: details.region,
-      status: details.status,
-      requestHeaders: headers,
-      requestBodyBytes: Buffer.byteLength(details.requestBody, 'utf8'),
-      // The whole body is kept when it fits: a rejected request is only worth
-      // capturing if it can be replayed byte for byte, and every property that
-      // could be checked without it — headers, model, size, message shape — has
-      // already been ruled out. Beyond this cap the head is what remains.
-      requestBody: details.requestBody.length <= BODY_CAPTURE_LIMIT
-        ? details.requestBody
-        : undefined,
-      requestBodyTruncatedAt: details.requestBody.length <= BODY_CAPTURE_LIMIT
-        ? undefined
-        : BODY_CAPTURE_LIMIT,
-      requestBodyHead: details.requestBody.slice(0, 8_000),
-      responseBody: details.responseBody.slice(0, 4_000),
-    }
     mkdirSync(directory, { recursive: true })
-    writeFileSync(join(directory, `chat-rejected-${Date.now()}.json`), JSON.stringify(record, null, 2))
+    writeFileSync(file, JSON.stringify(record, null, 2))
   } catch {
     // Never let diagnostics change the outcome of a user's turn.
+    return
+  }
+  void captureReplay(file, details)
+}
+
+/**
+ * Re-send a refused request once and record what happens.
+ *
+ * This is the difference between two very different diagnoses: a refusal that
+ * repeats for identical bytes is a property of the request, while one that does
+ * not is contextual — rate, timing, or state on the account. Neither can be told
+ * from the first refusal alone, and asking the user to reproduce twice would
+ * change the conditions being measured.
+ */
+async function captureReplay(
+  file: string,
+  details: { url: string, requestHeaders: Record<string, string>, requestBody: string },
+): Promise<void> {
+  try {
+    const response = await fetch(details.url, {
+      method: 'POST',
+      headers: details.requestHeaders,
+      body: details.requestBody,
+    })
+    const body = (await response.text()).slice(0, 4_000)
+    const record = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
+    record['replay'] = { status: response.status, responseBody: body }
+    writeFileSync(file, JSON.stringify(record, null, 2))
+  } catch {
+    // Same rule as the capture itself: never break the turn.
   }
 }
 
@@ -978,14 +1008,17 @@ export class WorkBuddyUpstreamClient {
     }
     if (response.ok) return { ok: true, response }
     const text = (await response.text()).slice(0, ERROR_BODY_LIMIT)
-    captureRejectedChat(captureDirectory(), {
-      url,
-      requestHeaders,
-      requestBody,
-      status: response.status,
-      responseBody: text,
-      region,
-    })
+    const capture = captureDirectory()
+    if (capture !== undefined) {
+      void captureRejectedChat(capture, {
+        url,
+        requestHeaders,
+        requestBody,
+        status: response.status,
+        responseBody: text,
+        region,
+      })
+    }
     return {
       ok: false,
       status: response.status,

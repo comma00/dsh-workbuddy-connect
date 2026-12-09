@@ -916,22 +916,34 @@ describe('rejected chat capture', () => {
 
     const files = await readdir(dir)
     expect(files).toHaveLength(1)
-    const text = await readFile(join(dir, files[0]!), 'utf8')
-    expect(text).not.toContain(SECRET)
-    const record = JSON.parse(text) as {
+    const file = join(dir, files[0]!)
+    // The replay runs in the background so it can never delay or break the
+    // turn; wait for it to land rather than racing it.
+    const readRecord = async () => JSON.parse(await readFile(file, 'utf8')) as {
       status: number
       url: string
       requestHeaders: Record<string, string>
       requestBodyBytes: number
       requestBody?: string
       responseBody: string
+      replay?: { status: number, responseBody: string }
     }
+    let record = await readRecord()
+    for (let attempt = 0; attempt < 50 && record.replay === undefined; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+      record = await readRecord()
+    }
+    const text = await readFile(file, 'utf8')
+    expect(text).not.toContain(SECRET)
     expect(record.status).toBe(400)
     expect(record.url).toContain('/v2/chat/completions')
     expect(record.requestHeaders['Authorization']).toBe('(redacted)')
     // The whole body is kept: a capture that cannot be replayed byte for byte
     // answers nothing about a refusal that depends on the request itself.
     expect(record.requestBody).toContain('hy4std')
+    // And the identical bytes were re-sent once, so the capture can answer
+    // whether the refusal repeats or was contextual.
+    expect(record.replay?.status).toBe(400)
     // The conversation-channel ids are the whole point of the capture: they are
     // what the gateway judges, and they are not secret.
     expect(record.requestHeaders['X-Conversation-ID']).toBeTruthy()
